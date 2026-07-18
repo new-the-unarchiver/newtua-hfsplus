@@ -1,16 +1,17 @@
 [package]
-name = "hfsplus-forensic"
-version = "0.2.0"
+name = "newtua-hfsplus"
+version = "0.2.0-newtua.1"
 edition = "2021"
 rust-version = "1.85"
 license = "Apache-2.0"
-description = "Forensic-grade, from-scratch Apple HFS+/HFSX reader — volume header geometry, catalog B-tree directory listing, and data-fork file extraction over a byte buffer"
-repository = "https://github.com/SecurityRonin/hfsplus-forensic"
-homepage = "https://github.com/SecurityRonin/hfsplus-forensic"
-documentation = "https://docs.rs/hfsplus-forensic"
+description = "Forced fork of SecurityRonin's `hfsplus-forensic` with the `forensicnomicon` dependency removed. Not maintained as a product."
+repository = "https://github.com/new-the-unarchiver/newtua-hfsplus"
 readme = "README.md"
 keywords = ["forensics", "hfs", "hfsplus", "filesystem", "dfir"]
 categories = ["parser-implementations", "filesystem"]
+
+[lib]
+name = "hfsplus_forensic"
 
 [dependencies]
 # decmpfs transparent-compression codecs (reuse, not reinvent):
