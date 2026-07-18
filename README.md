@@ -4,6 +4,12 @@ Forensic-grade, from-scratch Apple HFS+/HFSX reader — volume header geometry,
 catalog B-tree directory listing, and data-fork file extraction over a byte
 buffer. Library import path: `hfsplus_forensic`.
 
+
+Maintained only as a dependency of
+**[New The Unarchiver](https://github.com/new-the-unarchiver)** (`newtua`) — a
+cross-platform archive extractor written in Rust, a modern rewrite of the macOS
+tool The Unarchiver.
+
 ## This is a forced fork
 
 It exists to unblock our own build, not as a product of its own. We do **not
