@@ -45,7 +45,7 @@ timeline.
 
 1. **`[package]` in `Cargo.toml`**: `name`, `version`, `repository`, and
    `readme` changed to describe this fork (`newtua-hfsplus`,
-   `0.2.0-newtua.1`, this repository); `homepage` and `documentation`
+   `0.2.0-newtua.2`, this repository); `homepage` and `documentation`
    (previously pointing at the upstream repository and its docs.rs page)
    removed. `edition` stays `2021`, unchanged from upstream — it is **not**
    bumped to `2024` even though that is the default for `newtua`-authored
@@ -82,16 +82,36 @@ timeline.
    inheriting a `newtua`-workspace lint profile — this crate was written and
    verified against its own `#![forbid(unsafe_code)]` policy, not ours.
 5. **`HfsStat` gained a `mode: u16` field** (`lib.rs::record_stat`), read
-   from `HFSPlusBSDInfo.fileMode` at `data + 42` (u16 BE) for file records;
-   `0` for folders. Upstream's `HfsEntry`/`HfsPathEntry` only distinguish
-   file/folder, never symlink — the `newtua` consumer needs the BSD mode
-   bits to classify symlinks. Offset confirmed empirically against a real
-   symlink created with `ln -s` on a `newfs_hfs` volume: `mode & 0xF000 ==
-   0xA000` (`S_IFLNK`), vs `0x8000` (`S_IFREG`) for a plain file.
+   from `HFSPlusBSDInfo.fileMode` at `data + 42` (u16 BE). Upstream's
+   `HfsEntry`/`HfsPathEntry` only distinguish file/folder, never symlink —
+   the `newtua` consumer needs the BSD mode bits to classify symlinks.
+   Offset confirmed empirically against a real symlink created with `ln -s`
+   on a `newfs_hfs` volume: `mode & 0xF000 == 0xA000` (`S_IFLNK`), vs
+   `0x8000` (`S_IFREG`) for a plain file. Since `0.2.0-newtua.2` folder
+   records are read the same way rather than reported as `0`:
+   `HFSPlusCatalogFolder` carries `permissions` at the same offset as the
+   file record (TN1150), and without it a folder its owner had closed
+   (`0700`) is indistinguishable from a public one (`0755`).
+6. **Catalog timestamps read from their own fields** (`lib.rs::record_stat`),
+   since `0.2.0-newtua.2`. Upstream reads `created`, `modified` and
+   `accessed` one 4-byte field too high, so `modified` returns
+   `attributeModDate` — for a volume built by `hdiutil`, the moment the
+   volume was built rather than the moment the file was last written.
+   Nothing fails loudly: every extracted file simply carries a plausible
+   wrong date. TN1150 places `createDate` at `+12`, `contentModDate` at
+   `+16`, `attributeModDate` at `+20` and `accessDate` at `+24` from the
+   record body, identically for file and folder records; `size` (`+88`) and
+   `mode` (`+42`) in the same function were already right. Locked down by
+   `tests/catalog.rs::stat_reads_the_dates_from_their_own_fields`, which
+   poisons each field in a copy of the test volume and asks which value
+   moved — on a freshly made volume every stamp is equal, so comparing
+   values cannot catch the shift. Worth offering upstream.
 
 Everything else (`src/`, `tests/`) is unmodified from upstream 0.2.0. The
 `vfs`/`forensic-vfs` feature is present but not enabled by the `newtua`
-consumer — the volume is walked/stat'd/read directly instead.
+consumer — the volume is walked/stat'd/read directly instead. Modification 6
+does reach it, though: `vfs.rs` maps `born` from `created` and `modified`
+from `modified`, so both become correct there as well.
 
 ## License
 
