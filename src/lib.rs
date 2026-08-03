@@ -290,8 +290,9 @@ pub struct HfsStat {
     /// Access time (HFS+ epoch seconds).
     pub accessed: u32,
     /// `HFSPlusBSDInfo.fileMode` (raw BSD mode bits, e.g. `S_IFLNK` for a
-    /// symlink). `0` for a folder (no BSD info in `HFSPlusCatalogFolder`) or
-    /// when the record is too short to carry one.
+    /// symlink, `S_IFDIR | 0700` for a folder). `0` only when the record is too
+    /// short to carry one — both `HFSPlusCatalogFile` and
+    /// `HFSPlusCatalogFolder` place `permissions` at the same offset (TN1150).
     pub mode: u16,
 }
 
@@ -315,17 +316,27 @@ pub fn stat(volume: &[u8], cnid: u32) -> Option<HfsStat> {
 }
 
 /// If `rec` is the file or folder record for `cnid`, return its [`HfsStat`].
-/// Both HFSPlusCatalogFile and HFSPlusCatalogFolder share createDate@+16,
-/// contentModDate@+20, and accessDate@+28 (relative to the record body); the
-/// file additionally carries its data-fork `HFSPlusForkData` at +88, whose
-/// logicalSize is the first 8 bytes (TN1150).
+///
+/// Both HFSPlusCatalogFile and HFSPlusCatalogFolder share the same prefix
+/// (TN1150), relative to the record body: ID@+8, createDate@+12,
+/// contentModDate@+16, attributeModDate@+20, accessDate@+24, backupDate@+28,
+/// `HFSPlusBSDInfo permissions`@+32. The file additionally carries its data-fork
+/// `HFSPlusForkData` at +88, whose logicalSize is the first 8 bytes.
+///
+/// The three date offsets were once one field too high, so `modified` returned
+/// `attributeModDate` — the moment the volume was built, not the moment the file
+/// was last written. Nothing failed loudly: every extracted file simply carried
+/// a plausible wrong date. Verified against `hfsplus_attrs.hfs`, where the two
+/// differ by fifteen minutes; see the test below.
 fn record_stat(rec: &[u8], cnid: u32) -> Option<HfsStat> {
     if rec.len() < 8 {
         return None;
     }
     let key_len = be16(&rec[0..2]) as usize;
     let data = 2 + key_len;
-    // Need through accessDate@+32 at minimum for either record kind.
+    // Need through backupDate@+32 at minimum for either record kind; `mode`
+    // (+44) and the fork data (+96) are bounds-checked separately below,
+    // because a record may legitimately stop short of them.
     if data + 32 > rec.len() {
         return None;
     }
@@ -337,9 +348,9 @@ fn record_stat(rec: &[u8], cnid: u32) -> Option<HfsStat> {
     if be32(&rec[data + 8..data + 12]) != cnid {
         return None;
     }
-    let created = be32(&rec[data + 16..data + 20]);
-    let modified = be32(&rec[data + 20..data + 24]);
-    let accessed = be32(&rec[data + 28..data + 32]);
+    let created = be32(&rec[data + 12..data + 16]);
+    let modified = be32(&rec[data + 16..data + 20]);
+    let accessed = be32(&rec[data + 24..data + 28]);
     // A file record carries its data-fork logicalSize at +88 (8 bytes BE); a
     // folder has no fork, so its size is 0.
     let size = if is_dir {
@@ -351,11 +362,11 @@ fn record_stat(rec: &[u8], cnid: u32) -> Option<HfsStat> {
     };
     // HFSPlusBSDInfo.fileMode: u16 BE at data+42 (permissions@+32 precedes it
     // by 10 bytes — ownerID(4)@+32, groupID(4)@+36, adminFlags(1)@+40,
-    // ownerFlags(1)@+41, fileMode(2)@+42, TN1150). Folders carry no BSD info
-    // in this reader's model (matches #21a, which never surfaced folder mode).
-    let mode = if is_dir {
-        0
-    } else if data + 44 <= rec.len() {
+    // ownerFlags(1)@+41, fileMode(2)@+42, TN1150). Folders carry the same
+    // structure at the same offset and are read the same way: a folder whose
+    // owner closed it (0700) is indistinguishable from a public one (0755)
+    // without it.
+    let mode = if data + 44 <= rec.len() {
         be16(&rec[data + 42..data + 44])
     } else {
         0
