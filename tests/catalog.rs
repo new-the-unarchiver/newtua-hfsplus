@@ -104,6 +104,74 @@ fn stat_returns_size_kind_and_times() {
     assert!(hfs::stat(&vol, 999_999).is_none());
 }
 
+#[test]
+fn stat_reports_folder_permissions() {
+    // HFSPlusCatalogFolder carries `HFSPlusBSDInfo permissions` at the same
+    // offset as the file record (TN1150). This reader used to return 0 for
+    // folders, which made a folder its owner had closed (0700) look exactly
+    // like a public one (0755) to anyone extracting the volume.
+    let d = hfs::stat(&volume(), 19).expect("stat SUBDIR");
+    assert!(d.is_dir);
+    assert_eq!(d.mode & 0o7777, 0o755, "mode was 0o{:06o}", d.mode);
+    assert_eq!(d.mode & 0o170000, 0o040000, "S_IFDIR expected");
+}
+
+/// Offset of the catalog record body for `cnid`, found the same way the reader
+/// finds it: a file (2) or folder (1) record type whose ID field at +8 matches.
+fn record_body_offset(vol: &[u8], cnid: u32) -> usize {
+    (0..vol.len() - 96)
+        .find(|&i| {
+            matches!(i16::from_be_bytes([vol[i], vol[i + 1]]), 1 | 2)
+                && u32::from_be_bytes(vol[i + 8..i + 12].try_into().unwrap()) == cnid
+                // Reject coincidences: a real record has a plausible createDate
+                // (non-zero, and before ~2033 in HFS+ epoch seconds).
+                && (1..4_100_000_000)
+                    .contains(&u32::from_be_bytes(vol[i + 12..i + 16].try_into().unwrap()))
+        })
+        .expect("catalog record for cnid")
+}
+
+#[test]
+fn stat_reads_the_dates_from_their_own_fields() {
+    // The three dates sit at createDate@+12, contentModDate@+16 and
+    // accessDate@+24, with attributeModDate@+20 between the last two. Reading
+    // one field too high made `modified` report attributeModDate — the moment
+    // the volume was built rather than the moment the file was written. On a
+    // freshly made volume every stamp is equal, so no assertion about their
+    // values can catch that; each field is therefore poisoned in turn and the
+    // reader asked which one moved.
+    let base = volume();
+    let at = record_body_offset(&base, 18);
+
+    let poison = |field_offset: usize, value: u32| -> hfs::HfsStat {
+        let mut vol = base.clone();
+        vol[at + field_offset..at + field_offset + 4].copy_from_slice(&value.to_be_bytes());
+        hfs::stat(&vol, 18).expect("stat HELLO.TXT")
+    };
+
+    let clean = hfs::stat(&base, 18).expect("stat HELLO.TXT");
+
+    // attributeModDate is not a date this reader reports at all.
+    let s = poison(20, 0x1111_1111);
+    assert_eq!(s.created, clean.created);
+    assert_eq!(s.modified, clean.modified);
+    assert_eq!(s.accessed, clean.accessed);
+
+    // contentModDate is what `modified` means, and nothing else moves with it.
+    let s = poison(16, 0x2222_2222);
+    assert_eq!(s.modified, 0x2222_2222);
+    assert_eq!(s.created, clean.created);
+    assert_eq!(s.accessed, clean.accessed);
+
+    let s = poison(12, 0x3333_3333);
+    assert_eq!(s.created, 0x3333_3333);
+    assert_eq!(s.modified, clean.modified);
+
+    let s = poison(24, 0x4444_4444);
+    assert_eq!(s.accessed, 0x4444_4444);
+    assert_eq!(s.modified, clean.modified);
+}
+
 fn nested() -> Vec<u8> {
     std::fs::read(concat!(
         env!("CARGO_MANIFEST_DIR"),
