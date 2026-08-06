@@ -132,6 +132,26 @@ timeline.
    and extracting five volumes (including a real 218 MB DMG payload) with the
    old and new code and comparing output byte for byte and tree for tree:
    zero differences. Worth offering upstream.
+8. **The volume is read through a `VolumeSource`, not a `&[u8]`.** Upstream
+   takes the whole volume as one slice of memory, which forces a caller to
+   have the whole volume. For a bare file that is a memory map and costs
+   nothing; for a **compressed disk image it means decompressing all of it
+   before the first name can be listed** — 218.7 MB of a real DMG to reach the
+   1.6 MB of catalogue that a listing actually needs, 1.45 s where `7zz` takes
+   0.04 s. `VolumeSource` is `volume_len` plus `read_at(off, len)`, with
+   `read_into` for bodies so an extracted file is not copied twice; `[u8]`,
+   `Vec<u8>` and `[u8; N]` implement it by lending borrowed slices, so an
+   in-memory volume is exactly as fast as before, and the free functions keep
+   their `&[u8]` signatures. `newtua`'s DMG reader implements it over the
+   image's chunk table and decompresses only the chunks a read lands in:
+   listing that DMG went 1.45 s → **0.05 s**, extraction unchanged, and the
+   1416-entry listing plus all 1294 extracted files matched the old output
+   byte for byte, permissions, sizes and timestamps included.
+
+   The contract that matters is in the trait's own docs: a source that cannot
+   produce some bytes must return `None`, never zeros. Every parser here reads
+   what it gets as fact, so invented bytes become an invented listing — and a
+   quietly wrong answer is worse than a slow one. Worth offering upstream.
 
 Everything else (`src/`, `tests/`) is unmodified from upstream 0.2.0. The
 `vfs`/`forensic-vfs` feature is present but not enabled by the `newtua`

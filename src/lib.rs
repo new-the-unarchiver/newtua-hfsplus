@@ -86,6 +86,84 @@ pub fn parse(volume: &[u8]) -> Option<HfsVolume> {
     })
 }
 
+/// A volume the catalog reader takes its bytes from.
+///
+/// The reader needs a few hundred kilobytes out of a volume that may be
+/// gigabytes: the B-tree nodes under the catalog and the attributes file, and
+/// then the extents of whatever file someone actually asks for. Going through
+/// this trait instead of a `&[u8]` of the whole volume is what lets a caller
+/// produce those bytes on demand — a DMG can decompress only the chunks that
+/// are touched, rather than the entire image before the first name is listed.
+///
+/// `&[u8]` implements it by handing back borrowed slices, so a volume already
+/// in memory (or memory-mapped) costs nothing extra.
+pub trait VolumeSource {
+    /// Total size of the volume in bytes.
+    fn volume_len(&self) -> usize;
+
+    /// The bytes at `off .. off + len`, or `None` when the volume does not
+    /// reach that far or those bytes cannot be produced.
+    ///
+    /// `None` must mean *these bytes do not exist*. A source that cannot
+    /// reconstruct part of the volume must never return zeros in their place:
+    /// every parser here reads what comes back as fact, so invented bytes
+    /// become an invented listing — quietly, with nothing to show for it.
+    fn read_at(&self, off: usize, len: usize) -> Option<std::borrow::Cow<'_, [u8]>>;
+
+    /// Append the bytes at `off .. off + len` to `out`, leaving `out` untouched
+    /// on failure.
+    ///
+    /// The default goes through [`read_at`](Self::read_at), which is right for a
+    /// source that already holds the bytes and can lend them. A source that has
+    /// to *produce* them should override this and write straight into `out`:
+    /// otherwise every byte of every extracted file is copied twice — once into
+    /// whatever `read_at` returns, once out of it.
+    fn read_into(&self, off: usize, len: usize, out: &mut Vec<u8>) -> Option<()> {
+        out.extend_from_slice(&self.read_at(off, len)?);
+        Some(())
+    }
+}
+
+impl VolumeSource for [u8] {
+    fn volume_len(&self) -> usize {
+        self.len()
+    }
+
+    fn read_at(&self, off: usize, len: usize) -> Option<std::borrow::Cow<'_, [u8]>> {
+        self.get(off..off.checked_add(len)?)
+            .map(std::borrow::Cow::Borrowed)
+    }
+}
+
+// A generic parameter does not deref-coerce the way `&[u8]` does, so the two
+// shapes an in-memory volume actually arrives in get their own delegating
+// impls. Without them `Catalog::open(&vec)` would not compile while
+// `parse(&vec)` still would, which is a papercut with no reason behind it.
+impl VolumeSource for Vec<u8> {
+    fn volume_len(&self) -> usize {
+        self.as_slice().volume_len()
+    }
+
+    fn read_at(&self, off: usize, len: usize) -> Option<std::borrow::Cow<'_, [u8]>> {
+        self.as_slice().read_at(off, len)
+    }
+}
+
+impl<const N: usize> VolumeSource for [u8; N] {
+    fn volume_len(&self) -> usize {
+        self.as_slice().volume_len()
+    }
+
+    fn read_at(&self, off: usize, len: usize) -> Option<std::borrow::Cow<'_, [u8]>> {
+        self.as_slice().read_at(off, len)
+    }
+}
+
+/// How much of a fork is pulled from the source at a time. A fork extent can be
+/// gigabytes; a source that materialises what it hands back would otherwise
+/// have to hold a whole extent on top of the file being assembled.
+const FORK_READ_CHUNK: usize = 1 << 20;
+
 /// Catalog node ID of the root folder (TN1150).
 const ROOT_FOLDER_CNID: u32 = 2;
 /// Catalog record types (TN1150): folder / file leaf records.
@@ -121,48 +199,51 @@ pub(crate) const CATALOG_FORK_OFFSET: usize = 272;
 pub(crate) const ATTRIBUTES_FORK_OFFSET: usize = 352;
 
 /// Locate the catalog B-tree from the volume header (its first extent).
-pub(crate) fn locate_catalog(volume: &[u8]) -> Option<CatalogLoc> {
+pub(crate) fn locate_catalog<V: VolumeSource + ?Sized>(volume: &V) -> Option<CatalogLoc> {
     locate_btree(volume, CATALOG_FORK_OFFSET)
 }
 
 /// Locate the attributes B-tree, or `None` when the volume has no attributes
 /// file (its fork holds zero blocks — i.e. no extended attributes anywhere).
-pub(crate) fn locate_attributes(volume: &[u8]) -> Option<CatalogLoc> {
+pub(crate) fn locate_attributes<V: VolumeSource + ?Sized>(volume: &V) -> Option<CatalogLoc> {
     locate_btree(volume, ATTRIBUTES_FORK_OFFSET)
 }
 
 /// Locate a B-tree whose first-extent `HFSPlusForkData` sits at
 /// `fork_offset_in_header` bytes into the volume header. The catalog and
 /// attributes files share the identical fork-data + B-tree-header layout.
-pub(crate) fn locate_btree(volume: &[u8], fork_offset_in_header: usize) -> Option<CatalogLoc> {
+pub(crate) fn locate_btree<V: VolumeSource + ?Sized>(
+    volume: &V,
+    fork_offset_in_header: usize,
+) -> Option<CatalogLoc> {
     let h = VOLUME_HEADER_OFFSET;
-    let fork = h.checked_add(fork_offset_in_header)?;
-    if volume.len() < fork + 20 {
-        return None;
-    }
-    match be16(&volume[h..h + 2]) {
+    // Everything read below lies between the signature at +0 and the fork's
+    // first extent at `fork_offset_in_header + 20`, so one read covers it —
+    // and covers exactly as much as the old `volume.len() < fork + 20` check
+    // demanded, no more.
+    let head = volume.read_at(h, fork_offset_in_header.checked_add(20)?)?;
+    match be16(&head[0..2]) {
         SIG_HFS_PLUS | SIG_HFSX => {}
         _ => return None,
     }
-    let block_size = be32(&volume[h + 40..h + 44]) as usize;
+    let block_size = be32(&head[40..44]) as usize;
     if block_size == 0 {
         return None;
     }
+    let fork = fork_offset_in_header;
     // HFSPlusForkData: logicalSize(8) clumpSize(4) totalBlocks(4) extents(...).
     // A zero totalBlocks means the file does not exist (no attributes B-tree).
-    if be32(&volume[fork + 12..fork + 16]) == 0 {
+    if be32(&head[fork + 12..fork + 16]) == 0 {
         return None;
     }
     // First extent's startBlock is at fork+16.
-    let start_block = be32(&volume[fork + 16..fork + 20]) as usize;
+    let start_block = be32(&head[fork + 16..fork + 20]) as usize;
     let cat_base = start_block.checked_mul(block_size)?;
     // B-tree header record follows the 14-byte node descriptor of node 0.
-    let hdr = cat_base.checked_add(14)?;
-    if volume.len() < hdr + 20 {
-        return None;
-    }
-    let first_leaf = be32(&volume[hdr + 10..hdr + 14]);
-    let node_size = be16(&volume[hdr + 18..hdr + 20]) as usize;
+    let hdr_off = cat_base.checked_add(14)?;
+    let hdr = volume.read_at(hdr_off, 20)?;
+    let first_leaf = be32(&hdr[10..14]);
+    let node_size = be16(&hdr[18..20]) as usize;
     if node_size < 14 {
         return None;
     }
@@ -181,7 +262,11 @@ pub(crate) fn locate_btree(volume: &[u8], fork_offset_in_header: usize) -> Optio
 /// to it later ([`Catalog`]) instead of walking the whole B-tree again for every
 /// lookup — the difference between reading a volume once and reading it once per
 /// entry.
-pub(crate) fn for_each_record(volume: &[u8], loc: &CatalogLoc, mut f: impl FnMut(&[u8], usize)) {
+pub(crate) fn for_each_record<V: VolumeSource + ?Sized>(
+    volume: &V,
+    loc: &CatalogLoc,
+    mut f: impl FnMut(&[u8], usize),
+) {
     let mut node = loc.first_leaf;
     let mut walked = 0u32;
     while node != 0 && walked < MAX_LEAF_NODES {
@@ -192,10 +277,9 @@ pub(crate) fn for_each_record(volume: &[u8], loc: &CatalogLoc, mut f: impl FnMut
         else {
             break;
         };
-        if volume.len() < node_off + loc.node_size {
+        let Some(nd) = volume.read_at(node_off, loc.node_size) else {
             break;
-        }
-        let nd = &volume[node_off..node_off + loc.node_size];
+        };
         let f_link = be32(&nd[0..4]);
         let num_records = be16(&nd[10..12]) as usize;
         for i in 0..num_records {
@@ -253,7 +337,7 @@ impl Catalog {
     /// pass. Returns `None` if this is not an HFS+ volume or the catalog cannot
     /// be located.
     #[must_use]
-    pub fn open(volume: &[u8]) -> Option<Self> {
+    pub fn open<V: VolumeSource + ?Sized>(volume: &V) -> Option<Self> {
         let loc = locate_catalog(volume)?;
         let mut children: std::collections::HashMap<u32, Vec<HfsEntry>> =
             std::collections::HashMap::new();
@@ -294,10 +378,14 @@ impl Catalog {
         })
     }
 
-    /// The record slice for `at`, or `None` if the volume is shorter than the
-    /// index says — which can only happen on a truncated image.
-    fn record<'a>(&self, volume: &'a [u8], at: RecLoc) -> Option<&'a [u8]> {
-        volume.get(at.off..at.off.checked_add(at.len)?)
+    /// The record bytes for `at`, or `None` if the volume no longer reaches
+    /// that far — which can only happen on a truncated image.
+    fn record<'a, V: VolumeSource + ?Sized>(
+        &self,
+        volume: &'a V,
+        at: RecLoc,
+    ) -> Option<std::borrow::Cow<'a, [u8]>> {
+        volume.read_at(at.off, at.len)
     }
 
     /// List the immediate children of `parent_cnid`, in catalog order.
@@ -361,9 +449,9 @@ impl Catalog {
     /// `cnid` is not a file, or if a recognised compressed file cannot be
     /// decoded (it never returns a misleading empty or raw data fork).
     #[must_use]
-    pub fn read_file(&self, volume: &[u8], cnid: u32) -> Option<Vec<u8>> {
+    pub fn read_file<V: VolumeSource + ?Sized>(&self, volume: &V, cnid: u32) -> Option<Vec<u8>> {
         let &(_, at) = self.by_cnid.get(&cnid)?;
-        let (data_fork, resource_fork) = file_forks(self.record(volume, at)?, cnid)?;
+        let (data_fork, resource_fork) = file_forks(&self.record(volume, at)?, cnid)?;
 
         if let Some(xattr) = self.decmpfs_xattr(volume, cnid) {
             let resource = if resource_fork.logical > 0 {
@@ -381,9 +469,9 @@ impl Catalog {
 
     /// The `com.apple.decmpfs` extended attribute of `cnid`, or `None` when the
     /// file carries none (i.e. it is not transparently compressed).
-    fn decmpfs_xattr(&self, volume: &[u8], cnid: u32) -> Option<Vec<u8>> {
+    fn decmpfs_xattr<V: VolumeSource + ?Sized>(&self, volume: &V, cnid: u32) -> Option<Vec<u8>> {
         let &at = self.decmpfs.get(&cnid)?;
-        attr_inline_value(self.record(volume, at)?, cnid, DECMPFS_XATTR_NAME)
+        attr_inline_value(&self.record(volume, at)?, cnid, DECMPFS_XATTR_NAME)
     }
 }
 
@@ -625,20 +713,35 @@ fn parse_fork(fork: &[u8]) -> Option<Fork> {
 }
 
 /// Materialize a fork's bytes from `volume`, truncated to its logical size.
-fn fork_bytes(volume: &[u8], block_size: usize, fork: &Fork) -> Option<Vec<u8>> {
+fn fork_bytes<V: VolumeSource + ?Sized>(
+    volume: &V,
+    block_size: usize,
+    fork: &Fork,
+) -> Option<Vec<u8>> {
     let logical = fork.logical as usize;
-    let mut data = Vec::with_capacity(logical.min(1 << 20));
+    let volume_len = volume.volume_len();
+    let mut data = Vec::with_capacity(logical.min(FORK_READ_CHUNK));
     for &(start, count) in &fork.extents {
         if data.len() >= logical {
             break;
         }
         let begin = (start as usize).checked_mul(block_size)?;
         let len = (count as usize).checked_mul(block_size)?;
-        let end = begin.checked_add(len)?.min(volume.len());
-        if begin >= volume.len() {
+        let end = begin.checked_add(len)?.min(volume_len);
+        if begin >= volume_len {
             break;
         }
-        data.extend_from_slice(&volume[begin..end]);
+        // Read in bounded pieces: an extent can be gigabytes, and a source that
+        // has to build the bytes it hands back would otherwise hold a whole
+        // extent in memory on top of the file being assembled here. A `None`
+        // means the source could not produce bytes it had promised — that is a
+        // failure, not an excuse to leave a hole in the file.
+        let mut pos = begin;
+        while pos < end {
+            let take = (end - pos).min(FORK_READ_CHUNK);
+            volume.read_into(pos, take, &mut data)?;
+            pos += take;
+        }
     }
     data.truncate(logical);
     Some(data)
