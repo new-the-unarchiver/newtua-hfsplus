@@ -106,12 +106,41 @@ timeline.
    poisons each field in a copy of the test volume and asks which value
    moved — on a freshly made volume every stamp is equal, so comparing
    values cannot catch the shift. Worth offering upstream.
+7. **The catalog is read once, into a `Catalog` index** (`lib.rs`). Upstream's
+   `list_dir`, `walk`, `stat` and `read_file` each walk the whole catalog
+   B-tree from its first leaf, so the cost of listing a volume grows with the
+   **square** of its entry count: `walk` re-walks per directory and the
+   consumer then calls `stat` per entry. Measured on `hdiutil`-built HFS+
+   volumes, listing alone —
+
+   | files | upstream shape | `Catalog` | `7zz` |
+   |------:|---------------:|----------:|------:|
+   |  8 000 |  0.29 s | 0.01 s | 0.03 s |
+   | 16 000 |  1.17 s | 0.03 s | 0.05 s |
+   | 32 000 |  7.06 s | 0.06 s | 0.11 s |
+
+   — because at 32 000 files a 14 MB catalog was re-read 32 643 times: 459 GB
+   of memory traffic, which at this machine's 65 GB/s is exactly the seven
+   seconds observed. Extraction had the same shape (`read_file` re-walked the
+   catalog *and* the attributes B-tree per file): 19.97 s → 3.26 s at 32 000
+   files, against `7zz`'s 6.53 s. `Catalog::open` makes one pass and keeps,
+   per CNID, the parsed `HfsStat` plus the *byte offset* of its record — not
+   the record's bytes, so an entry costs a few dozen bytes whatever the size
+   of its file. The free functions `list_root`/`list_dir`/`walk`/`stat`/
+   `read_file` remain, now as one-shot wrappers that build a `Catalog` and
+   drop it, so upstream's API still compiles unchanged. Verified by listing
+   and extracting five volumes (including a real 218 MB DMG payload) with the
+   old and new code and comparing output byte for byte and tree for tree:
+   zero differences. Worth offering upstream.
 
 Everything else (`src/`, `tests/`) is unmodified from upstream 0.2.0. The
 `vfs`/`forensic-vfs` feature is present but not enabled by the `newtua`
 consumer — the volume is walked/stat'd/read directly instead. Modification 6
 does reach it, though: `vfs.rs` maps `born` from `created` and `modified`
-from `modified`, so both become correct there as well.
+from `modified`, so both become correct there as well. Modification 7 reaches
+it only through the wrappers: `vfs.rs` still asks one question per call and so
+keeps upstream's cost — it is a per-lookup VFS API with nowhere to hold an
+index, and the `newtua` consumer does not enable it.
 
 ## License
 

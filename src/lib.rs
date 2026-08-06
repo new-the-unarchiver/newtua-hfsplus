@@ -174,8 +174,14 @@ pub(crate) fn locate_btree(volume: &[u8], fork_offset_in_header: usize) -> Optio
     })
 }
 
-/// Walk the catalog leaf-node chain, invoking `f` with each record slice.
-pub(crate) fn for_each_record(volume: &[u8], loc: &CatalogLoc, mut f: impl FnMut(&[u8])) {
+/// Walk the catalog leaf-node chain, invoking `f` with each record slice and
+/// that slice's absolute byte offset within `volume`.
+///
+/// The offset is what lets a caller remember where a record lived and come back
+/// to it later ([`Catalog`]) instead of walking the whole B-tree again for every
+/// lookup — the difference between reading a volume once and reading it once per
+/// entry.
+pub(crate) fn for_each_record(volume: &[u8], loc: &CatalogLoc, mut f: impl FnMut(&[u8], usize)) {
     let mut node = loc.first_leaf;
     let mut walked = 0u32;
     while node != 0 && walked < MAX_LEAF_NODES {
@@ -199,14 +205,193 @@ pub(crate) fn for_each_record(volume: &[u8], loc: &CatalogLoc, mut f: impl FnMut
             };
             let rec = be16(&nd[slot..slot + 2]) as usize;
             if rec + 8 <= loc.node_size {
-                f(&nd[rec..]);
+                f(&nd[rec..], node_off + rec);
             }
         }
         node = f_link;
     }
 }
 
+/// Where one record lives in the volume: the absolute byte offset of its first
+/// byte, and how many bytes remain from there to the end of its B-tree node
+/// (which is the slice every `record_*` parser expects).
+#[derive(Debug, Clone, Copy)]
+struct RecLoc {
+    off: usize,
+    len: usize,
+}
+
+/// The catalog of an HFS+ volume, read **once**.
+///
+/// Every lookup this crate offers — list a directory, stat an entry, read a
+/// file — needs the same B-tree. Reading it per lookup makes the cost of
+/// listing a volume grow with the *square* of its entry count: a volume of
+/// 32 000 files re-read a 14 MB catalog 32 000 times, 459 GB of memory traffic
+/// and seven seconds, where reading it once takes a tenth of that. So it is read
+/// once here, into a name/parent map plus the byte offset of each record, and
+/// every later question is answered from that.
+///
+/// The index deliberately stores *offsets*, not record bytes: an entry costs a
+/// few dozen bytes regardless of how large its file is, and the record itself is
+/// re-read from the volume only when something actually asks for it.
+pub struct Catalog {
+    /// Allocation block size, needed to turn fork extents into byte ranges.
+    block_size: usize,
+    /// Children per parent CNID, in the order the B-tree yielded them — the
+    /// same order the old per-call scan produced, so listings do not shift.
+    children: std::collections::HashMap<u32, Vec<HfsEntry>>,
+    /// Per CNID: its parsed stat plus where its record lives. First record wins,
+    /// matching the old scan, which stopped at the first match.
+    by_cnid: std::collections::HashMap<u32, (HfsStat, RecLoc)>,
+    /// Where the `com.apple.decmpfs` attribute record lives, per CNID. Empty
+    /// when the volume has no attributes file at all.
+    decmpfs: std::collections::HashMap<u32, RecLoc>,
+}
+
+impl Catalog {
+    /// Read the whole catalog (and the attributes B-tree, when present) in one
+    /// pass. Returns `None` if this is not an HFS+ volume or the catalog cannot
+    /// be located.
+    #[must_use]
+    pub fn open(volume: &[u8]) -> Option<Self> {
+        let loc = locate_catalog(volume)?;
+        let mut children: std::collections::HashMap<u32, Vec<HfsEntry>> =
+            std::collections::HashMap::new();
+        let mut by_cnid = std::collections::HashMap::new();
+        for_each_record(volume, &loc, |rec, off| {
+            let at = RecLoc {
+                off,
+                len: rec.len(),
+            };
+            if let Some(stat) = record_stat(rec) {
+                by_cnid.entry(stat.cnid).or_insert((stat, at));
+            }
+            if let Some((parent, entry)) = record_entry(rec) {
+                children.entry(parent).or_default().push(entry);
+            }
+        });
+
+        // The attributes B-tree is absent on a volume with no extended
+        // attributes anywhere, which is not an error — it just means no file
+        // here is transparently compressed.
+        let mut decmpfs = std::collections::HashMap::new();
+        if let Some(attr_loc) = locate_attributes(volume) {
+            for_each_record(volume, &attr_loc, |rec, off| {
+                if let Some(cnid) = attr_inline_cnid(rec, DECMPFS_XATTR_NAME) {
+                    decmpfs.entry(cnid).or_insert(RecLoc {
+                        off,
+                        len: rec.len(),
+                    });
+                }
+            });
+        }
+
+        Some(Catalog {
+            block_size: loc.block_size,
+            children,
+            by_cnid,
+            decmpfs,
+        })
+    }
+
+    /// The record slice for `at`, or `None` if the volume is shorter than the
+    /// index says — which can only happen on a truncated image.
+    fn record<'a>(&self, volume: &'a [u8], at: RecLoc) -> Option<&'a [u8]> {
+        volume.get(at.off..at.off.checked_add(at.len)?)
+    }
+
+    /// List the immediate children of `parent_cnid`, in catalog order.
+    ///
+    /// Entries include HFS+ private metadata directories (real, not hidden);
+    /// thread records are skipped. An unknown or childless folder lists empty.
+    #[must_use]
+    pub fn list_dir(&self, parent_cnid: u32) -> Vec<HfsEntry> {
+        self.children.get(&parent_cnid).cloned().unwrap_or_default()
+    }
+
+    /// List the volume's root directory. See [`Catalog::list_dir`].
+    #[must_use]
+    pub fn list_root(&self) -> Vec<HfsEntry> {
+        self.list_dir(ROOT_FOLDER_CNID)
+    }
+
+    /// The [`HfsStat`] of `cnid`, or `None` when no file/folder record carries
+    /// that ID (thread records have no times and are not indexed).
+    #[must_use]
+    pub fn stat(&self, cnid: u32) -> Option<HfsStat> {
+        self.by_cnid.get(&cnid).map(|&(stat, _)| stat)
+    }
+
+    /// Every file and folder in the volume, depth-first from the root, with
+    /// `/`-joined paths. A visited-CNID set guards against cycles in a corrupt
+    /// catalog.
+    #[must_use]
+    pub fn walk(&self) -> Vec<HfsPathEntry> {
+        let mut out = Vec::new();
+        let mut visited = std::collections::HashSet::new();
+        visited.insert(ROOT_FOLDER_CNID);
+        let mut stack = vec![(ROOT_FOLDER_CNID, String::new())];
+        while let Some((parent, prefix)) = stack.pop() {
+            for e in self.list_dir(parent) {
+                let path = if prefix.is_empty() {
+                    e.name.clone()
+                } else {
+                    format!("{prefix}/{}", e.name)
+                };
+                if e.is_dir && visited.insert(e.cnid) {
+                    stack.push((e.cnid, path.clone()));
+                }
+                out.push(HfsPathEntry {
+                    path,
+                    is_dir: e.is_dir,
+                    cnid: e.cnid,
+                });
+            }
+        }
+        out
+    }
+
+    /// Read a file's contents by catalog node ID.
+    ///
+    /// For a normal file this returns the data fork (concatenated extents,
+    /// truncated to the logical size). For an HFS+/APFS **transparently
+    /// compressed** file — one carrying a `com.apple.decmpfs` extended
+    /// attribute — the data fork is empty and the real bytes are decoded from
+    /// the xattr (inline) or the resource fork ([`decmpfs`]). Returns `None` if
+    /// `cnid` is not a file, or if a recognised compressed file cannot be
+    /// decoded (it never returns a misleading empty or raw data fork).
+    #[must_use]
+    pub fn read_file(&self, volume: &[u8], cnid: u32) -> Option<Vec<u8>> {
+        let &(_, at) = self.by_cnid.get(&cnid)?;
+        let (data_fork, resource_fork) = file_forks(self.record(volume, at)?, cnid)?;
+
+        if let Some(xattr) = self.decmpfs_xattr(volume, cnid) {
+            let resource = if resource_fork.logical > 0 {
+                fork_bytes(volume, self.block_size, &resource_fork)
+            } else {
+                None
+            };
+            // Fail loud: a decmpfs file we cannot decode returns None, never the
+            // empty data fork — silent data loss is the bug this whole path fixes.
+            return decmpfs::decompress(&xattr, resource.as_deref()).ok();
+        }
+
+        fork_bytes(volume, self.block_size, &data_fork)
+    }
+
+    /// The `com.apple.decmpfs` extended attribute of `cnid`, or `None` when the
+    /// file carries none (i.e. it is not transparently compressed).
+    fn decmpfs_xattr(&self, volume: &[u8], cnid: u32) -> Option<Vec<u8>> {
+        let &at = self.decmpfs.get(&cnid)?;
+        attr_inline_value(self.record(volume, at)?, cnid, DECMPFS_XATTR_NAME)
+    }
+}
+
 /// List the root directory of an HFS+ volume.  See [`list_dir`].
+///
+/// Convenience for a single lookup: it builds a whole [`Catalog`] and throws it
+/// away. Anything asking more than one question of the same volume should build
+/// the [`Catalog`] once instead.
 #[must_use]
 pub fn list_root(volume: &[u8]) -> Option<Vec<HfsEntry>> {
     list_dir(volume, ROOT_FOLDER_CNID)
@@ -220,18 +405,11 @@ pub fn list_root(volume: &[u8]) -> Option<Vec<HfsEntry>> {
 /// hidden); thread records are skipped.  Returns `None` if this is not an HFS+
 /// volume or the catalog cannot be located.  Assumes the catalog fits in its
 /// first extent (true for typical optical/hybrid volumes).
+///
+/// Convenience for a single lookup — see [`list_root`].
 #[must_use]
 pub fn list_dir(volume: &[u8], parent_cnid: u32) -> Option<Vec<HfsEntry>> {
-    let loc = locate_catalog(volume)?;
-    let mut entries = Vec::new();
-    for_each_record(volume, &loc, |rec| {
-        if let Some((parent, entry)) = record_entry(rec) {
-            if parent == parent_cnid {
-                entries.push(entry);
-            }
-        }
-    });
-    Some(entries)
+    Some(Catalog::open(volume)?.list_dir(parent_cnid))
 }
 
 /// Read a file's data-fork contents by catalog node ID.
@@ -247,29 +425,11 @@ pub fn list_dir(volume: &[u8], parent_cnid: u32) -> Option<Vec<HfsEntry>> {
 /// fork ([`decmpfs`]). Returns `None` if `cnid` is not a file, or if a
 /// recognised compressed file cannot be decoded (it never returns a misleading
 /// empty or raw data fork in that case).
+///
+/// Convenience for a single lookup — see [`list_root`].
 #[must_use]
 pub fn read_file(volume: &[u8], cnid: u32) -> Option<Vec<u8>> {
-    let loc = locate_catalog(volume)?;
-    let mut forks: Option<(Fork, Fork)> = None;
-    for_each_record(volume, &loc, |rec| {
-        if forks.is_none() {
-            forks = file_forks(rec, cnid);
-        }
-    });
-    let (data_fork, resource_fork) = forks?;
-
-    if let Some(xattr) = decmpfs_xattr(volume, cnid) {
-        let resource = if resource_fork.logical > 0 {
-            fork_bytes(volume, loc.block_size, &resource_fork)
-        } else {
-            None
-        };
-        // Fail loud: a decmpfs file we cannot decode returns None, never the
-        // empty data fork — silent data loss is the bug this whole path fixes.
-        return decmpfs::decompress(&xattr, resource.as_deref()).ok();
-    }
-
-    fork_bytes(volume, loc.block_size, &data_fork)
+    Catalog::open(volume)?.read_file(volume, cnid)
 }
 
 /// Per-CNID metadata for one catalog entry: kind, data-fork size, and the three
@@ -303,19 +463,14 @@ pub struct HfsStat {
 /// `volume` must contain the whole HFS+ volume from its first byte (header at
 /// offset 1024). Returns `None` if this is not an HFS+ volume or no file/folder
 /// record with `cnid` exists (thread records carry no times and are skipped).
+///
+/// Convenience for a single lookup — see [`list_root`].
 #[must_use]
 pub fn stat(volume: &[u8], cnid: u32) -> Option<HfsStat> {
-    let loc = locate_catalog(volume)?;
-    let mut found = None;
-    for_each_record(volume, &loc, |rec| {
-        if found.is_none() {
-            found = record_stat(rec, cnid);
-        }
-    });
-    found
+    Catalog::open(volume)?.stat(cnid)
 }
 
-/// If `rec` is the file or folder record for `cnid`, return its [`HfsStat`].
+/// Parse `rec` into its [`HfsStat`] if it is a file or folder record.
 ///
 /// Both HFSPlusCatalogFile and HFSPlusCatalogFolder share the same prefix
 /// (TN1150), relative to the record body: ID@+8, createDate@+12,
@@ -328,7 +483,7 @@ pub fn stat(volume: &[u8], cnid: u32) -> Option<HfsStat> {
 /// was last written. Nothing failed loudly: every extracted file simply carried
 /// a plausible wrong date. Verified against `hfsplus_attrs.hfs`, where the two
 /// differ by fifteen minutes; see the test below.
-fn record_stat(rec: &[u8], cnid: u32) -> Option<HfsStat> {
+fn record_stat(rec: &[u8]) -> Option<HfsStat> {
     if rec.len() < 8 {
         return None;
     }
@@ -345,9 +500,7 @@ fn record_stat(rec: &[u8], cnid: u32) -> Option<HfsStat> {
         RECORD_FILE => false,
         _ => return None, // thread records and anything else carry no times
     };
-    if be32(&rec[data + 8..data + 12]) != cnid {
-        return None;
-    }
+    let cnid = be32(&rec[data + 8..data + 12]);
     let created = be32(&rec[data + 12..data + 16]);
     let modified = be32(&rec[data + 16..data + 20]);
     let accessed = be32(&rec[data + 24..data + 28]);
@@ -491,32 +644,18 @@ fn fork_bytes(volume: &[u8], block_size: usize, fork: &Fork) -> Option<Vec<u8>> 
     Some(data)
 }
 
-/// Look up the `com.apple.decmpfs` extended attribute for `cnid` by walking the
-/// attributes B-tree. Returns `None` if the volume has no attributes file or the
-/// file carries no such attribute (i.e. it is not transparently compressed).
-pub(crate) fn decmpfs_xattr(volume: &[u8], cnid: u32) -> Option<Vec<u8>> {
-    let loc = locate_attributes(volume)?;
-    let mut found = None;
-    for_each_record(volume, &loc, |rec| {
-        if found.is_none() {
-            found = attr_inline_value(rec, cnid, DECMPFS_XATTR_NAME);
-        }
-    });
-    found
-}
-
-/// If `rec` is the inline-data attribute record for `(cnid, want_name)`, return
-/// its value. `HFSPlusAttrKey`: keyLength(2) pad(2) fileID@4 startBlock@8
-/// attrNameLen@12 attrName@14 (UTF-16 BE). `HFSPlusAttrData`: recordType@key_end
-/// reserved[2] attrSize@+12 attrData@+16.
-fn attr_inline_value(rec: &[u8], cnid: u32, want_name: &str) -> Option<Vec<u8>> {
+/// If `rec` is an inline-data attribute record named `want_name`, return the
+/// CNID it belongs to and the byte range of its value within `rec`.
+///
+/// `HFSPlusAttrKey`: keyLength(2) pad(2) fileID@4 startBlock@8 attrNameLen@12
+/// attrName@14 (UTF-16 BE). `HFSPlusAttrData`: recordType@key_end reserved[2]
+/// attrSize@+12 attrData@+16.
+fn attr_inline_range(rec: &[u8], want_name: &str) -> Option<(u32, std::ops::Range<usize>)> {
     if rec.len() < 14 {
         return None;
     }
     let key_len = be16(&rec[0..2]) as usize;
-    if be32(&rec[4..8]) != cnid {
-        return None;
-    }
+    let cnid = be32(&rec[4..8]);
     let name_len = be16(&rec[12..14]) as usize;
     let name_end = 14usize.checked_add(name_len.checked_mul(2)?)?;
     if name_end > rec.len() {
@@ -533,11 +672,24 @@ fn attr_inline_value(rec: &[u8], cnid: u32, want_name: &str) -> Option<Vec<u8>> 
         return None;
     }
     let attr_size = be32(&rec[body + 12..body + 16]) as usize;
-    let end = body.checked_add(16)?.checked_add(attr_size)?;
+    let start = body.checked_add(16)?;
+    let end = start.checked_add(attr_size)?;
     if end > rec.len() {
         return None;
     }
-    Some(rec[body + 16..end].to_vec())
+    Some((cnid, start..end))
+}
+
+/// The CNID of an inline-data attribute record named `want_name`, for indexing.
+fn attr_inline_cnid(rec: &[u8], want_name: &str) -> Option<u32> {
+    attr_inline_range(rec, want_name).map(|(cnid, _)| cnid)
+}
+
+/// If `rec` is the inline-data attribute record for `(cnid, want_name)`, return
+/// its value.
+fn attr_inline_value(rec: &[u8], cnid: u32, want_name: &str) -> Option<Vec<u8>> {
+    let (found, range) = attr_inline_range(rec, want_name)?;
+    (found == cnid).then(|| rec[range].to_vec())
 }
 
 /// Decode a big-endian UTF-16 byte slice to a `String` (lossy).
@@ -572,33 +724,9 @@ pub struct HfsPathEntry {
 ///
 /// Returns `None` if this is not an HFS+ volume.  A visited-CNID set guards
 /// against cycles in a corrupt catalog.
+///
+/// Convenience for a single lookup — see [`list_root`].
 #[must_use]
 pub fn walk(volume: &[u8]) -> Option<Vec<HfsPathEntry>> {
-    // Confirm this is an HFS+ volume up front so a non-HFS buffer yields None.
-    list_dir(volume, ROOT_FOLDER_CNID)?;
-    let mut out = Vec::new();
-    let mut visited = std::collections::HashSet::new();
-    visited.insert(ROOT_FOLDER_CNID);
-    let mut stack = vec![(ROOT_FOLDER_CNID, String::new())];
-    while let Some((parent, prefix)) = stack.pop() {
-        let Some(entries) = list_dir(volume, parent) else {
-            continue;
-        };
-        for e in entries {
-            let path = if prefix.is_empty() {
-                e.name.clone()
-            } else {
-                format!("{prefix}/{}", e.name)
-            };
-            if e.is_dir && visited.insert(e.cnid) {
-                stack.push((e.cnid, path.clone()));
-            }
-            out.push(HfsPathEntry {
-                path,
-                is_dir: e.is_dir,
-                cnid: e.cnid,
-            });
-        }
-    }
-    Some(out)
+    Some(Catalog::open(volume)?.walk())
 }

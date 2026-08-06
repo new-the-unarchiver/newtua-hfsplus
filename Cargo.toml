@@ -1,6 +1,6 @@
 [package]
 name = "newtua-hfsplus"
-version = "0.2.0-newtua.2"
+version = "0.3.0-newtua.1"
 edition = "2021"
 rust-version = "1.85"
 license = "Apache-2.0"
