@@ -214,7 +214,7 @@ fn catalog_answers_every_question_from_one_read() {
 
 #[test]
 fn catalog_of_a_non_hfs_buffer_is_none() {
-    assert!(hfs::Catalog::open(&[0u8; 4096]).is_none());
+    assert!(hfs::Catalog::open(&[0u8; 4096][..]).is_none());
 }
 
 fn nested() -> Vec<u8> {

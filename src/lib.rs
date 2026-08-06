@@ -66,10 +66,18 @@ impl HfsVolume {
 #[must_use]
 pub fn parse(volume: &[u8]) -> Option<HfsVolume> {
     let h = VOLUME_HEADER_OFFSET;
-    if volume.len() < h + 52 {
+    parse_header(volume.get(h..h + VOLUME_HEADER_FIELDS_LEN)?)
+}
+
+/// How far into the Volume Header the fields [`parse`] reports reach.
+pub(crate) const VOLUME_HEADER_FIELDS_LEN: usize = 52;
+
+/// Parse a Volume Header that begins at `hdr[0]`, `VOLUME_HEADER_FIELDS_LEN`
+/// bytes long.
+fn parse_header(hdr: &[u8]) -> Option<HfsVolume> {
+    if hdr.len() < VOLUME_HEADER_FIELDS_LEN {
         return None;
     }
-    let hdr = &volume[h..];
     let kind = match be16(&hdr[0..2]) {
         SIG_HFS_PLUS => HfsKind::HfsPlus,
         SIG_HFSX => HfsKind::Hfsx,
@@ -122,6 +130,20 @@ pub trait VolumeSource {
         out.extend_from_slice(&self.read_at(off, len)?);
         Some(())
     }
+
+    /// Tell the source that the whole volume is about to be read.
+    ///
+    /// A source that builds bytes on demand can only see one request at a time,
+    /// and from there it cannot tell "list the names" (a fraction of a percent
+    /// of the volume) from "extract everything" (all of it). Guessing from the
+    /// access pattern is possible and wrong: the two look alike until it is too
+    /// late to profit from the difference. So the caller, who knows, says it —
+    /// and a source that reconstructs the volume in parallel can do the whole
+    /// job in one pass instead of a request at a time.
+    ///
+    /// Purely an optimisation: the default does nothing, and a source that
+    /// ignores it stays correct.
+    fn prefetch_all(&self) {}
 }
 
 impl VolumeSource for [u8] {
@@ -135,21 +157,13 @@ impl VolumeSource for [u8] {
     }
 }
 
-// A generic parameter does not deref-coerce the way `&[u8]` does, so the two
-// shapes an in-memory volume actually arrives in get their own delegating
-// impls. Without them `Catalog::open(&vec)` would not compile while
-// `parse(&vec)` still would, which is a papercut with no reason behind it.
+// A generic parameter does not deref-coerce the way `&[u8]` does, so the one
+// shape an owned in-memory volume actually arrives in gets its own delegating
+// impl. Without it `Catalog::open(&vec)` would not compile while `parse(&vec)`
+// still would, which is a papercut with no reason behind it. An array is not
+// worth a second one: `&arr[..]` costs four characters at the call site, and
+// this is a published API that has to be carried for good.
 impl VolumeSource for Vec<u8> {
-    fn volume_len(&self) -> usize {
-        self.as_slice().volume_len()
-    }
-
-    fn read_at(&self, off: usize, len: usize) -> Option<std::borrow::Cow<'_, [u8]>> {
-        self.as_slice().read_at(off, len)
-    }
-}
-
-impl<const N: usize> VolumeSource for [u8; N] {
     fn volume_len(&self) -> usize {
         self.as_slice().volume_len()
     }
@@ -163,6 +177,18 @@ impl<const N: usize> VolumeSource for [u8; N] {
 /// gigabytes; a source that materialises what it hands back would otherwise
 /// have to hold a whole extent on top of the file being assembled.
 const FORK_READ_CHUNK: usize = 1 << 20;
+
+/// Parse the volume header from any [`VolumeSource`]. See [`parse`].
+///
+/// Exists so a caller reading through the trait does not have to know how much
+/// of the volume start `parse` needs and hand it a slice of exactly that size:
+/// that number lives here, and a caller repeating it would silently stop
+/// recognising volumes the day it changed.
+#[must_use]
+pub fn parse_source<V: VolumeSource + ?Sized>(volume: &V) -> Option<HfsVolume> {
+    let head = volume.read_at(VOLUME_HEADER_OFFSET, VOLUME_HEADER_FIELDS_LEN)?;
+    parse_header(&head)
+}
 
 /// Catalog node ID of the root folder (TN1150).
 const ROOT_FOLDER_CNID: u32 = 2;
@@ -328,14 +354,23 @@ pub struct Catalog {
     /// matching the old scan, which stopped at the first match.
     by_cnid: std::collections::HashMap<u32, (HfsStat, RecLoc)>,
     /// Where the `com.apple.decmpfs` attribute record lives, per CNID. Empty
-    /// when the volume has no attributes file at all.
+    /// when the volume has no attributes file at all — not an error, it just
+    /// means no file here is transparently compressed.
+    ///
+    /// Indexed in the same `open` as the catalog even though only `read_file`
+    /// consults it. Deferring it to first use was tried and **measured slower**
+    /// (0,07 s against 0,06 s listing a real DMG): building the entry list
+    /// reads the target of every symlink, a target is a file body, and reading
+    /// a body consults this index — so the tree is walked during listing
+    /// regardless, just later and out of order. Only a volume with no symlinks
+    /// at all would save anything, and the volumes where this tree is large are
+    /// application bundles, which always have them.
     decmpfs: std::collections::HashMap<u32, RecLoc>,
 }
 
 impl Catalog {
-    /// Read the whole catalog (and the attributes B-tree, when present) in one
-    /// pass. Returns `None` if this is not an HFS+ volume or the catalog cannot
-    /// be located.
+    /// Read the whole catalog in one pass. Returns `None` if this is not an
+    /// HFS+ volume or the catalog cannot be located.
     #[must_use]
     pub fn open<V: VolumeSource + ?Sized>(volume: &V) -> Option<Self> {
         let loc = locate_catalog(volume)?;
@@ -355,13 +390,10 @@ impl Catalog {
             }
         });
 
-        // The attributes B-tree is absent on a volume with no extended
-        // attributes anywhere, which is not an error — it just means no file
-        // here is transparently compressed.
         let mut decmpfs = std::collections::HashMap::new();
         if let Some(attr_loc) = locate_attributes(volume) {
             for_each_record(volume, &attr_loc, |rec, off| {
-                if let Some(cnid) = attr_inline_cnid(rec, DECMPFS_XATTR_NAME) {
+                if let Some((cnid, _)) = attr_inline_range(rec, DECMPFS_XATTR_NAME) {
                     decmpfs.entry(cnid).or_insert(RecLoc {
                         off,
                         len: rec.len(),
@@ -378,14 +410,9 @@ impl Catalog {
         })
     }
 
-    /// The record bytes for `at`, or `None` if the volume no longer reaches
-    /// that far — which can only happen on a truncated image.
-    fn record<'a, V: VolumeSource + ?Sized>(
-        &self,
-        volume: &'a V,
-        at: RecLoc,
-    ) -> Option<std::borrow::Cow<'a, [u8]>> {
-        volume.read_at(at.off, at.len)
+    /// The immediate children of `parent_cnid`, in catalog order, borrowed.
+    fn children_of(&self, parent_cnid: u32) -> &[HfsEntry] {
+        self.children.get(&parent_cnid).map_or(&[], Vec::as_slice)
     }
 
     /// List the immediate children of `parent_cnid`, in catalog order.
@@ -394,7 +421,7 @@ impl Catalog {
     /// thread records are skipped. An unknown or childless folder lists empty.
     #[must_use]
     pub fn list_dir(&self, parent_cnid: u32) -> Vec<HfsEntry> {
-        self.children.get(&parent_cnid).cloned().unwrap_or_default()
+        self.children_of(parent_cnid).to_vec()
     }
 
     /// List the volume's root directory. See [`Catalog::list_dir`].
@@ -420,7 +447,10 @@ impl Catalog {
         visited.insert(ROOT_FOLDER_CNID);
         let mut stack = vec![(ROOT_FOLDER_CNID, String::new())];
         while let Some((parent, prefix)) = stack.pop() {
-            for e in self.list_dir(parent) {
+            // By reference: the only thing kept from each child is its name,
+            // spliced into a path. Going through `list_dir` would copy every
+            // name of every directory just to drop the copy a line later.
+            for e in self.children_of(parent) {
                 let path = if prefix.is_empty() {
                     e.name.clone()
                 } else {
@@ -451,7 +481,8 @@ impl Catalog {
     #[must_use]
     pub fn read_file<V: VolumeSource + ?Sized>(&self, volume: &V, cnid: u32) -> Option<Vec<u8>> {
         let &(_, at) = self.by_cnid.get(&cnid)?;
-        let (data_fork, resource_fork) = file_forks(&self.record(volume, at)?, cnid)?;
+        // No CNID to re-check: the record was found *by* this CNID.
+        let (data_fork, resource_fork) = file_forks(&volume.read_at(at.off, at.len)?)?;
 
         if let Some(xattr) = self.decmpfs_xattr(volume, cnid) {
             let resource = if resource_fork.logical > 0 {
@@ -469,9 +500,13 @@ impl Catalog {
 
     /// The `com.apple.decmpfs` extended attribute of `cnid`, or `None` when the
     /// file carries none (i.e. it is not transparently compressed).
+    ///
     fn decmpfs_xattr<V: VolumeSource + ?Sized>(&self, volume: &V, cnid: u32) -> Option<Vec<u8>> {
         let &at = self.decmpfs.get(&cnid)?;
-        attr_inline_value(&self.record(volume, at)?, cnid, DECMPFS_XATTR_NAME)
+        // No CNID to re-check: the record was indexed under this CNID.
+        let rec = volume.read_at(at.off, at.len)?;
+        let (_, range) = attr_inline_range(&rec, DECMPFS_XATTR_NAME)?;
+        Some(rec[range].to_vec())
     }
 }
 
@@ -662,10 +697,14 @@ const DECMPFS_XATTR_NAME: &str = "com.apple.decmpfs";
 /// inline (the only form the small decmpfs header ever uses).
 const ATTR_INLINE_DATA: u32 = 0x10;
 
-/// If `rec` is the file record for `cnid`, return its `(data_fork,
-/// resource_fork)`. The file record holds the data fork's `HFSPlusForkData` at
-/// +88 and the resource fork's at +168 (TN1150).
-fn file_forks(rec: &[u8], cnid: u32) -> Option<(Fork, Fork)> {
+/// If `rec` is a file record, return its `(data_fork, resource_fork)`. The file
+/// record holds the data fork's `HFSPlusForkData` at +88 and the resource
+/// fork's at +168 (TN1150).
+///
+/// The record-type check stays — a folder record must not pass for a file — but
+/// there is no CNID to match against: the caller reached this record *through*
+/// its CNID.
+fn file_forks(rec: &[u8]) -> Option<(Fork, Fork)> {
     if rec.len() < 8 {
         return None;
     }
@@ -675,9 +714,6 @@ fn file_forks(rec: &[u8], cnid: u32) -> Option<(Fork, Fork)> {
         return None;
     }
     if i16::from_be_bytes([rec[data], rec[data + 1]]) != RECORD_FILE {
-        return None;
-    }
-    if be32(&rec[data + 8..data + 12]) != cnid {
         return None;
     }
     let data_fork = parse_fork(&rec[data + 88..])?;
@@ -764,7 +800,7 @@ fn attr_inline_range(rec: &[u8], want_name: &str) -> Option<(u32, std::ops::Rang
     if name_end > rec.len() {
         return None;
     }
-    if decode_utf16(&rec[14..name_end]) != want_name {
+    if !utf16_equals_ascii(&rec[14..name_end], want_name) {
         return None;
     }
     let body = 2 + key_len;
@@ -783,16 +819,22 @@ fn attr_inline_range(rec: &[u8], want_name: &str) -> Option<(u32, std::ops::Rang
     Some((cnid, start..end))
 }
 
-/// The CNID of an inline-data attribute record named `want_name`, for indexing.
-fn attr_inline_cnid(rec: &[u8], want_name: &str) -> Option<u32> {
-    attr_inline_range(rec, want_name).map(|(cnid, _)| cnid)
-}
-
-/// If `rec` is the inline-data attribute record for `(cnid, want_name)`, return
-/// its value.
-fn attr_inline_value(rec: &[u8], cnid: u32, want_name: &str) -> Option<Vec<u8>> {
-    let (found, range) = attr_inline_range(rec, want_name)?;
-    (found == cnid).then(|| rec[range].to_vec())
+/// True when a big-endian UTF-16 name equals an ASCII string.
+///
+/// Compares in place rather than decoding: this runs on **every** record of the
+/// attributes B-tree, and a volume where most files are transparently
+/// compressed has one such record per file. Building a `Vec<u16>` and a
+/// `String` for each of them, to compare against a constant and throw both
+/// away, is two allocations per file for nothing.
+///
+/// `want` must be ASCII — the one name asked for here is.
+fn utf16_equals_ascii(bytes: &[u8], want: &str) -> bool {
+    debug_assert!(want.is_ascii());
+    bytes.len() == want.len() * 2
+        && bytes
+            .chunks_exact(2)
+            .zip(want.as_bytes())
+            .all(|(unit, &ascii)| unit == [0, ascii])
 }
 
 /// Decode a big-endian UTF-16 byte slice to a `String` (lossy).

@@ -148,10 +148,15 @@ timeline.
    1416-entry listing plus all 1294 extracted files matched the old output
    byte for byte, permissions, sizes and timestamps included.
 
-   The contract that matters is in the trait's own docs: a source that cannot
-   produce some bytes must return `None`, never zeros. Every parser here reads
-   what it gets as fact, so invented bytes become an invented listing — and a
-   quietly wrong answer is worse than a slow one. Worth offering upstream.
+   Two things in the trait carry their reasoning in its own docs. A source that
+   cannot produce some bytes must return `None`, **never zeros** — every parser
+   here reads what it gets as fact, so invented bytes become an invented
+   listing, and a quietly wrong answer is worse than a slow one. And
+   `prefetch_all` is how a caller says "the whole volume is about to be read":
+   from inside a single request a source cannot tell listing from extracting,
+   and guessing that from the access pattern was tried and abandoned — the
+   thresholds that worked on one image mis-fired on the next.
+   Worth offering upstream.
 
 Everything else (`src/`, `tests/`) is unmodified from upstream 0.2.0. The
 `vfs`/`forensic-vfs` feature is present but not enabled by the `newtua`
