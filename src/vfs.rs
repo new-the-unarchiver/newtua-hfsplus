@@ -145,32 +145,29 @@ impl FileSystem for HfsFs {
         }
         // A node with no fork — a directory, or a compressed file whose payload
         // is inline in the attribute B-tree — occupies no run. That is an
-        // answer, so it is an empty stream and not an error.
+        // answer, so it is an empty stream and not an error. A CNID no record
+        // carries is a different matter and is refused above, by `meta`.
+        self.meta(ino)?;
         let runs = self
             .catalog
             .file_runs(&self.volume, cnid)
             .unwrap_or_default();
-        let out: Vec<VfsResult<RunInfo>> = runs
-            .into_iter()
-            .map(|r| {
-                Ok(RunInfo {
-                    run: ByteRun {
-                        image_offset: r.offset,
-                        len: r.len,
-                        flags: RunFlags {
-                            compressed: r.compressed,
-                            ..RunFlags::default()
-                        },
+        Ok(ExtentStream::new(runs.into_iter().map(|r| {
+            Ok(RunInfo {
+                run: ByteRun {
+                    image_offset: r.offset,
+                    len: r.len,
+                    flags: RunFlags {
+                        compressed: r.compressed,
+                        ..RunFlags::default()
                     },
-                    // HFS+ has an allocation bitmap, but a run reached through a
-                    // live catalog record is allocated by construction; carving
-                    // deleted records is the follow-up that would need the
-                    // bitmap.
-                    alloc: RunAlloc::Allocated,
-                })
+                },
+                // HFS+ has an allocation bitmap, but a run reached through a
+                // live catalog record is allocated by construction; carving
+                // deleted records is the follow-up that would need the bitmap.
+                alloc: RunAlloc::Allocated,
             })
-            .collect();
-        Ok(ExtentStream::new(out.into_iter()))
+        })))
     }
 
     fn lookup(&self, parent: FileId, name: &[u8]) -> VfsResult<Option<FileId>> {
