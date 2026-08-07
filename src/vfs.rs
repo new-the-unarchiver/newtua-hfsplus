@@ -11,9 +11,9 @@
 //! (Paranoid Gatekeeper).
 
 use forensic_vfs::{
-    Allocation, DirEntry, DirStream, ExtentStream, FileId, FileSystem, FsKind, FsMeta, MacbTimes,
-    NodeKind, NodeStream, ResidencyKind, SectorSizes, SmallHex, StreamId, TimeResolution,
-    TimeSource, TimeStamp, TimeZonePolicy, VfsError, VfsResult,
+    Allocation, ByteRun, DirEntry, DirStream, ExtentStream, FileId, FileSystem, FsKind, FsMeta,
+    MacbTimes, NodeKind, NodeStream, ResidencyKind, RunAlloc, RunFlags, RunInfo, SectorSizes,
+    SmallHex, StreamId, TimeResolution, TimeSource, TimeStamp, TimeZonePolicy, VfsError, VfsResult,
 };
 
 use crate::{Catalog, HfsStat, HfsVolume, ROOT_FOLDER_CNID};
@@ -135,11 +135,42 @@ impl FileSystem for HfsFs {
         Ok(DirStream::new(out.into_iter()))
     }
 
-    fn extents(&self, _ino: FileId, _stream: StreamId) -> VfsResult<ExtentStream> {
-        // The reader materializes whole forks; per-run extent byte-run exposure
-        // is a follow-up (it would re-parse the fork's HFSPlusForkData extents
-        // here). Return an empty stream rather than fabricate runs.
-        Ok(ExtentStream::empty())
+    fn extents(&self, ino: FileId, stream: StreamId) -> VfsResult<ExtentStream> {
+        let cnid = cnid_of(ino)?;
+        if stream != StreamId::Default {
+            return Err(VfsError::Unsupported {
+                layer: "hfs+ stream",
+                scheme: format!("{stream:?}"),
+            });
+        }
+        // A node with no fork — a directory, or a compressed file whose payload
+        // is inline in the attribute B-tree — occupies no run. That is an
+        // answer, so it is an empty stream and not an error.
+        let runs = self
+            .catalog
+            .file_runs(&self.volume, cnid)
+            .unwrap_or_default();
+        let out: Vec<VfsResult<RunInfo>> = runs
+            .into_iter()
+            .map(|r| {
+                Ok(RunInfo {
+                    run: ByteRun {
+                        image_offset: r.offset,
+                        len: r.len,
+                        flags: RunFlags {
+                            compressed: r.compressed,
+                            ..RunFlags::default()
+                        },
+                    },
+                    // HFS+ has an allocation bitmap, but a run reached through a
+                    // live catalog record is allocated by construction; carving
+                    // deleted records is the follow-up that would need the
+                    // bitmap.
+                    alloc: RunAlloc::Allocated,
+                })
+            })
+            .collect();
+        Ok(ExtentStream::new(out.into_iter()))
     }
 
     fn lookup(&self, parent: FileId, name: &[u8]) -> VfsResult<Option<FileId>> {
@@ -193,22 +224,19 @@ impl FileSystem for HfsFs {
                 scheme: format!("{stream:?}"),
             });
         }
-        let data = self
-            .catalog
-            .read_file(&self.volume, cnid)
+        // Only what the range needs. Assembling the whole file and copying one
+        // buffer out of it — what this used to do — made a caller reading a
+        // file the way this contract intends, in buffers, pay for the file once
+        // per buffer: a hundred megabytes read in 64 KiB pieces cost a hundred
+        // and sixty gigabytes of decompression.
+        self.catalog
+            .read_range(&self.volume, cnid, off, buf)
             .ok_or_else(|| VfsError::Decode {
                 layer: "hfs+ file",
                 offset: off,
                 detail: format!("cannot read file CNID {cnid}"),
                 bytes: SmallHex::new(&[]),
-            })?;
-        let start = usize::try_from(off).unwrap_or(usize::MAX);
-        if start >= data.len() {
-            return Ok(0);
-        }
-        let n = buf.len().min(data.len() - start);
-        buf[..n].copy_from_slice(&data[start..start + n]);
-        Ok(n)
+            })
     }
 
     fn read_link(&self, _ino: FileId, _cap: usize) -> VfsResult<Vec<u8>> {

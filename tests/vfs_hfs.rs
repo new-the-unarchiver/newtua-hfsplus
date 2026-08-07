@@ -182,15 +182,43 @@ fn read_at_of_a_directory_is_loud() {
 }
 
 #[test]
-fn forensic_surface_defaults_are_empty() {
+fn extents_report_where_the_file_actually_lies() {
     let fs = open_real_volume();
-    // extents/deleted/unallocated are follow-ups: empty streams, not errors.
+    let runs: Vec<_> = fs
+        .extents(FileId::Opaque(18), StreamId::Default)
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    // icat: HELLO.TXT is nine bytes; a nine-byte file is one extent.
+    assert_eq!(runs.len(), 1, "got {runs:?}");
+    let run = runs[0].run;
+    assert_eq!(run.len, 9);
+    assert!(!run.flags.compressed);
+    let vol = volume_bytes();
+    let start = usize::try_from(run.image_offset).unwrap();
     assert_eq!(
-        fs.extents(FileId::Opaque(18), StreamId::Default)
+        &vol[start..start + 9],
+        b"hello hfs",
+        "the run must point at the file's own bytes"
+    );
+}
+
+#[test]
+fn a_directory_has_no_extents() {
+    let fs = open_real_volume();
+    // SUBDIR has no fork at all — no runs, and that is an answer, not a failure.
+    assert_eq!(
+        fs.extents(FileId::Opaque(19), StreamId::Default)
             .unwrap()
             .count(),
         0
     );
+}
+
+#[test]
+fn forensic_surface_defaults_are_empty() {
+    let fs = open_real_volume();
+    // deleted/unallocated carving is a follow-up: empty streams, not errors.
     assert_eq!(fs.deleted().unwrap().count(), 0);
     assert_eq!(fs.unallocated().unwrap().count(), 0);
     // A node with no reparse target reads as an empty link.

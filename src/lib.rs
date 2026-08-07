@@ -469,7 +469,20 @@ impl Catalog {
         out
     }
 
-    /// Read a file's contents by catalog node ID.
+    /// The data and resource forks of the file `cnid` names, or `None` when no
+    /// file record carries that ID.
+    fn forks_of<V: VolumeSource + ?Sized>(&self, volume: &V, cnid: u32) -> Option<(Fork, Fork)> {
+        let &(_, at) = self.by_cnid.get(&cnid)?;
+        // No CNID to re-check: the record was found *by* this CNID.
+        //
+        // `at.len` runs to the end of the record's B-tree node, which is
+        // kilobytes; a file record with both its forks is under eight hundred
+        // bytes. That difference is paid on every read of every file, so the
+        // read is capped at what the parser can possibly consume.
+        file_forks(&volume.read_at(at.off, at.len.min(FILE_RECORD_MAX))?)
+    }
+
+    /// Read a file's contents by catalog node ID, whole, into memory.
     ///
     /// For a normal file this returns the data fork (concatenated extents,
     /// truncated to the logical size). For an HFS+/APFS **transparently
@@ -478,24 +491,177 @@ impl Catalog {
     /// the xattr (inline) or the resource fork ([`decmpfs`]). Returns `None` if
     /// `cnid` is not a file, or if a recognised compressed file cannot be
     /// decoded (it never returns a misleading empty or raw data fork).
+    ///
+    /// Costs as much memory as the file is long, so it suits something known to
+    /// be short — a symlink target, a small resource. Extraction goes through
+    /// [`read_file_into`](Self::read_file_into) instead.
     #[must_use]
     pub fn read_file<V: VolumeSource + ?Sized>(&self, volume: &V, cnid: u32) -> Option<Vec<u8>> {
-        let &(_, at) = self.by_cnid.get(&cnid)?;
-        // No CNID to re-check: the record was found *by* this CNID.
-        let (data_fork, resource_fork) = file_forks(&volume.read_at(at.off, at.len)?)?;
+        // The data-fork size, which is 0 for a compressed file — so the reserve
+        // is a hint, never a promise, and it is capped either way: the number
+        // comes off the volume, and reserving whatever it claims turns a
+        // two-byte edit into an allocation of any size.
+        let hint = self.by_cnid.get(&cnid).map_or(0, |&(st, _)| st.size);
+        let mut out = Vec::with_capacity(usize::try_from(hint).unwrap_or(0).min(FORK_READ_CHUNK));
+        self.read_file_into(volume, cnid, &mut out).ok()?;
+        Some(out)
+    }
 
-        if let Some(xattr) = self.decmpfs_xattr(volume, cnid) {
-            let resource = if resource_fork.logical > 0 {
-                fork_bytes(volume, self.block_size, &resource_fork)
-            } else {
-                None
-            };
-            // Fail loud: a decmpfs file we cannot decode returns None, never the
-            // empty data fork — silent data loss is the bug this whole path fixes.
-            return decmpfs::decompress(&xattr, resource.as_deref()).ok();
+    /// Write a file's contents to `out` as they are produced.
+    ///
+    /// Same bytes as [`read_file`](Self::read_file) — the data fork, or the
+    /// decoded body of a transparently compressed file — but the peak memory is
+    /// one piece of the file rather than all of it, so extracting a four-gigabyte
+    /// file costs megabytes.
+    ///
+    /// # The half-written body
+    ///
+    /// A failure can arrive **after** some bytes have already reached `out`:
+    /// that is what streaming means, and it is the one thing a caller must plan
+    /// for. Whatever `out` writes to has to be discarded on `Err` — a truncated
+    /// file is indistinguishable from a whole one once it is on disk, and it is
+    /// worse than no file at all, because it reads as success. A caller that
+    /// cannot discard should use [`read_file`](Self::read_file) and pay the
+    /// memory. (Blocks are all-or-nothing, so the cut always lands on a block
+    /// boundary — which does not make the file any less truncated.)
+    ///
+    /// # Errors
+    ///
+    /// [`std::io::ErrorKind::InvalidData`] when `cnid` is not a file, or when a
+    /// compressed file cannot be decoded — never a misleading empty or raw data
+    /// fork. Any other kind came from `out`. That split is deliberate: it is how
+    /// a caller tells a broken volume from a full disk.
+    pub fn read_file_into<V: VolumeSource + ?Sized>(
+        &self,
+        volume: &V,
+        cnid: u32,
+        out: &mut dyn std::io::Write,
+    ) -> std::io::Result<()> {
+        let (data_fork, resource_fork) = self
+            .forks_of(volume, cnid)
+            .ok_or_else(|| unreadable(format!("no file record for cnid {cnid}")))?;
+        let Some(xattr) = self.decmpfs_xattr(volume, cnid) else {
+            return ForkCursor {
+                volume,
+                block_size: self.block_size,
+                fork: &data_fork,
+            }
+            .copy_to(out);
+        };
+        let resource = ForkCursor {
+            volume,
+            block_size: self.block_size,
+            fork: &resource_fork,
+        };
+        let blocks = compressed_blocks(&xattr, &resource).map_err(unreadable)?;
+        // One buffer, reused: a block is 64 KiB whatever the file weighs.
+        let mut buf = Vec::new();
+        for i in 0..blocks.count() {
+            buf.clear();
+            blocks.decode(i, &mut buf).map_err(unreadable)?;
+            out.write_all(&buf)?;
         }
+        Ok(())
+    }
 
-        fork_bytes(volume, self.block_size, &data_fork)
+    /// Where a file's bytes lie in the volume, in file order.
+    ///
+    /// For a normal file these are the data fork's extents, and reading them end
+    /// to end gives the file. For a **transparently compressed** file they are
+    /// the resource fork's extents and every one is marked `compressed`, because
+    /// what lies there is the payload, not the contents — a consumer that carved
+    /// those bytes and called them the file would produce garbage, so the
+    /// distinction is stated rather than left to be discovered.
+    ///
+    /// Empty when a compressed file keeps its payload inline in the attribute
+    /// B-tree: those bytes are not in any fork, so there is no run to report.
+    /// `None` when `cnid` is not a file.
+    #[must_use]
+    pub fn file_runs<V: VolumeSource + ?Sized>(
+        &self,
+        volume: &V,
+        cnid: u32,
+    ) -> Option<Vec<FileRun>> {
+        let (data_fork, resource_fork) = self.forks_of(volume, cnid)?;
+        let compressed = self.decmpfs.contains_key(&cnid);
+        let fork = if compressed {
+            &resource_fork
+        } else {
+            &data_fork
+        };
+        let cursor = ForkCursor {
+            volume,
+            block_size: self.block_size,
+            fork,
+        };
+        let mut runs = Vec::new();
+        cursor.for_each_run(0, fork.logical, |offset, len| {
+            runs.push(FileRun {
+                offset,
+                len: len as u64,
+                compressed,
+            });
+            Some(())
+        })?;
+        Some(runs)
+    }
+
+    /// Read `buf.len()` bytes of a file starting at byte `off`, returning how
+    /// many were read (`0` at or past the end of the file).
+    ///
+    /// Touches only what the range needs: the extents it falls in for a normal
+    /// file, the compressed blocks it falls in for a transparently compressed
+    /// one. Reading a whole file through repeated calls therefore costs about
+    /// what reading it once costs, instead of once per call.
+    ///
+    /// `None` when `cnid` is not a file, or when the volume or the decoder could
+    /// not produce those bytes.
+    #[must_use]
+    pub fn read_range<V: VolumeSource + ?Sized>(
+        &self,
+        volume: &V,
+        cnid: u32,
+        off: u64,
+        buf: &mut [u8],
+    ) -> Option<usize> {
+        let (data_fork, resource_fork) = self.forks_of(volume, cnid)?;
+        let Some(xattr) = self.decmpfs_xattr(volume, cnid) else {
+            return ForkCursor {
+                volume,
+                block_size: self.block_size,
+                fork: &data_fork,
+            }
+            .copy_into(off, buf);
+        };
+        let resource = ForkCursor {
+            volume,
+            block_size: self.block_size,
+            fork: &resource_fork,
+        };
+        let blocks = compressed_blocks(&xattr, &resource).ok()?;
+        let size = blocks.uncompressed_size();
+        if off >= size {
+            return Some(0);
+        }
+        let want = usize::try_from((buf.len() as u64).min(size - off)).ok()?;
+        let mut done = 0usize;
+        let mut block = blocks.index_at(off);
+        let mut decoded = Vec::new();
+        while done < want && block < blocks.count() {
+            let range = blocks.range_of(block);
+            decoded.clear();
+            blocks.decode(block, &mut decoded).ok()?;
+            let within = usize::try_from(off.checked_add(done as u64)? - range.start).ok()?;
+            let take = decoded.len().checked_sub(within)?.min(want - done);
+            if take == 0 {
+                break;
+            }
+            buf.get_mut(done..done + take)?
+                .copy_from_slice(decoded.get(within..within + take)?);
+            done += take;
+            block += 1;
+        }
+        Some(done)
     }
 
     /// The `com.apple.decmpfs` extended attribute of `cnid`, or `None` when the
@@ -504,7 +670,20 @@ impl Catalog {
     fn decmpfs_xattr<V: VolumeSource + ?Sized>(&self, volume: &V, cnid: u32) -> Option<Vec<u8>> {
         let &at = self.decmpfs.get(&cnid)?;
         // No CNID to re-check: the record was indexed under this CNID.
-        let rec = volume.read_at(at.off, at.len)?;
+        //
+        // Peek first, then read exactly the record. For a resource-fork type —
+        // every large compressed file — the whole attribute is the 16-byte
+        // decmpfs header, while `at.len` runs to the end of a B-tree node. Read
+        // that node instead and a range read of a compressed file pays a node
+        // per call, which is the constant that made reading a file in pieces
+        // cost twice reading it whole.
+        let head = volume.read_at(at.off, at.len.min(ATTR_RECORD_PEEK))?;
+        let want = attr_record_len(&head).map_or(at.len, |n| n.min(at.len));
+        let rec = if want <= head.len() {
+            head
+        } else {
+            volume.read_at(at.off, want)?
+        };
         let (_, range) = attr_inline_range(&rec, DECMPFS_XATTR_NAME)?;
         Some(rec[range].to_vec())
     }
@@ -748,39 +927,223 @@ fn parse_fork(fork: &[u8]) -> Option<Fork> {
     Some(Fork { logical, extents })
 }
 
-/// Materialize a fork's bytes from `volume`, truncated to its logical size.
-fn fork_bytes<V: VolumeSource + ?Sized>(
-    volume: &V,
+/// One run of a file's bytes, as they lie in the volume.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FileRun {
+    /// Byte offset from the start of the volume.
+    pub offset: u64,
+    /// Length of the run in bytes.
+    pub len: u64,
+    /// True when these bytes are the *compressed payload* of a transparently
+    /// compressed file rather than its contents. Reading them gives the stored
+    /// form, which has to be decoded before it is the file.
+    pub compressed: bool,
+}
+
+/// One fork's bytes, addressed from the fork's own start.
+///
+/// A fork is a list of extents — runs of allocation blocks — so "byte `n` of
+/// this file" is a walk over that list rather than a slice index. Every access
+/// to a body goes through here, which is what lets the same code answer "pour
+/// the whole file out" and "give me these 512 bytes" without either one holding
+/// the file.
+struct ForkCursor<'a, V: VolumeSource + ?Sized> {
+    volume: &'a V,
     block_size: usize,
-    fork: &Fork,
-) -> Option<Vec<u8>> {
-    let logical = fork.logical as usize;
-    let volume_len = volume.volume_len();
-    let mut data = Vec::with_capacity(logical.min(FORK_READ_CHUNK));
-    for &(start, count) in &fork.extents {
-        if data.len() >= logical {
-            break;
+    fork: &'a Fork,
+}
+
+impl<V: VolumeSource + ?Sized> ForkCursor<'_, V> {
+    /// Call `f(volume_offset, len)` for each volume byte run holding
+    /// `off .. off + len` of the fork, in fork order, and return how many bytes
+    /// the runs came to.
+    ///
+    /// Short of `len` in two honest cases: the fork ends, or the volume does.
+    /// The second means a volume truncated below what its own catalog claims;
+    /// the walk stops there rather than carrying on with the next extent, since
+    /// splicing later extents onto a hole would build a file that looks whole
+    /// and is not.
+    fn for_each_run(
+        &self,
+        off: u64,
+        len: u64,
+        mut f: impl FnMut(u64, usize) -> Option<()>,
+    ) -> Option<u64> {
+        let logical = self.fork.logical;
+        if off >= logical {
+            return Some(0);
         }
-        let begin = (start as usize).checked_mul(block_size)?;
-        let len = (count as usize).checked_mul(block_size)?;
-        let end = begin.checked_add(len)?.min(volume_len);
-        if begin >= volume_len {
-            break;
+        let want = len.min(logical - off);
+        let block = self.block_size as u64;
+        let volume_len = self.volume.volume_len() as u64;
+        let mut done: u64 = 0;
+        // Where in the fork the extent under consideration begins.
+        let mut fork_pos: u64 = 0;
+        for &(start, count) in &self.fork.extents {
+            if done == want {
+                break;
+            }
+            let extent_len = u64::from(count).checked_mul(block)?;
+            let extent_end = fork_pos.checked_add(extent_len)?;
+            let cursor = off.checked_add(done)?;
+            if cursor >= extent_end {
+                fork_pos = extent_end;
+                continue;
+            }
+            let within = cursor - fork_pos;
+            let base = u64::from(start).checked_mul(block)?.checked_add(within)?;
+            let full = (extent_len - within).min(want - done);
+            let take = full.min(volume_len.saturating_sub(base));
+            if take == 0 {
+                break;
+            }
+            f(base, usize::try_from(take).ok()?)?;
+            done += take;
+            if take < full {
+                break; // the volume stops short of what the fork promised
+            }
+            fork_pos = extent_end;
         }
-        // Read in bounded pieces: an extent can be gigabytes, and a source that
-        // has to build the bytes it hands back would otherwise hold a whole
-        // extent in memory on top of the file being assembled here. A `None`
-        // means the source could not produce bytes it had promised — that is a
-        // failure, not an excuse to leave a hole in the file.
-        let mut pos = begin;
-        while pos < end {
-            let take = (end - pos).min(FORK_READ_CHUNK);
-            volume.read_into(pos, take, &mut data)?;
-            pos += take;
-        }
+        Some(done)
     }
-    data.truncate(logical);
-    Some(data)
+
+    /// Append `off .. off + len` of the fork to `out`, returning how many bytes
+    /// arrived.
+    fn append(&self, off: u64, len: usize, out: &mut Vec<u8>) -> Option<u64> {
+        self.for_each_run(off, len as u64, |base, run| {
+            // Bounded pieces: an extent can be gigabytes, and a source that has
+            // to *build* the bytes it hands back would otherwise hold a whole
+            // extent in memory on top of the body being written out.
+            let start = usize::try_from(base).ok()?;
+            let mut pos = 0usize;
+            while pos < run {
+                let piece = (run - pos).min(FORK_READ_CHUNK);
+                self.volume.read_into(start.checked_add(pos)?, piece, out)?;
+                pos += piece;
+            }
+            Some(())
+        })
+    }
+
+    /// Fill `buf` from fork offset `off`, returning how many bytes were written
+    /// (short only at the end of the fork or of the volume).
+    fn copy_into(&self, off: u64, buf: &mut [u8]) -> Option<usize> {
+        let mut done = 0usize;
+        self.for_each_run(off, buf.len() as u64, |base, run| {
+            let start = usize::try_from(base).ok()?;
+            let got = self.volume.read_at(start, run)?;
+            buf.get_mut(done..done.checked_add(run)?)?
+                .copy_from_slice(&got);
+            done += run;
+            Some(())
+        })?;
+        Some(done)
+    }
+
+    /// Pour the whole fork into `out`, a bounded piece at a time.
+    ///
+    /// Peak memory is one piece, not one file — which is the entire reason this
+    /// exists.
+    fn copy_to(&self, out: &mut dyn std::io::Write) -> std::io::Result<()> {
+        let logical = self.fork.logical;
+        let mut buf = Vec::with_capacity(
+            usize::try_from(logical)
+                .unwrap_or(FORK_READ_CHUNK)
+                .min(FORK_READ_CHUNK),
+        );
+        let mut pos = 0u64;
+        while pos < logical {
+            buf.clear();
+            let n = self
+                .append(pos, FORK_READ_CHUNK, &mut buf)
+                .ok_or_else(|| unreadable("volume source could not produce a file's bytes"))?;
+            if n == 0 {
+                break;
+            }
+            out.write_all(&buf)?;
+            pos += n;
+        }
+        Ok(())
+    }
+}
+
+impl<V: VolumeSource + ?Sized> decmpfs::ForkBytes for ForkCursor<'_, V> {
+    fn len(&self) -> u64 {
+        self.fork.logical
+    }
+
+    fn read_into(
+        &self,
+        off: u64,
+        len: usize,
+        out: &mut Vec<u8>,
+    ) -> std::result::Result<(), decmpfs::DecmpfsError> {
+        let before = out.len();
+        let got = self
+            .append(off, len, out)
+            .ok_or(decmpfs::DecmpfsError::OutOfBounds)?;
+        if got != len as u64 {
+            out.truncate(before);
+            return Err(decmpfs::DecmpfsError::OutOfBounds);
+        }
+        Ok(())
+    }
+}
+
+/// Locate the blocks of a transparently compressed file.
+///
+/// The resource fork arrives as a cursor, not as bytes: an even (resource-fork)
+/// type stores a payload as large as the compressed file, and materialising it
+/// to decode one 64 KiB block is exactly the memory this path exists to stop
+/// spending. A fork of zero length is *no* fork, as it always was — a
+/// resource-fork type then fails with `MissingResourceFork` rather than with a
+/// bounds error further in.
+fn compressed_blocks<'a, V: VolumeSource + ?Sized>(
+    xattr: &'a [u8],
+    resource: &'a ForkCursor<'a, V>,
+) -> std::result::Result<decmpfs::Blocks<'a>, decmpfs::DecmpfsError> {
+    let fork: Option<&'a dyn decmpfs::ForkBytes> = if resource.fork.logical > 0 {
+        Some(resource)
+    } else {
+        None
+    };
+    decmpfs::Blocks::open(xattr, fork)
+}
+
+/// The volume said something a file cannot be built from.
+///
+/// Kept apart from a write failure by its kind: `InvalidData` is always ours,
+/// so a consumer can tell "this archive is broken" from "the disk filled up"
+/// without guessing.
+fn unreadable(detail: impl std::fmt::Display) -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::InvalidData, format!("hfs+: {detail}"))
+}
+
+/// Upper bound on the bytes of a catalog file record [`file_forks`] reads: the
+/// key (a `HFSPlusCatalogKey` is at most 518 bytes — parentID, then a name of up
+/// to 255 UTF-16 units), the record body, and both `HFSPlusForkData` structures,
+/// the second of which ends at +248.
+const FILE_RECORD_MAX: usize = 1024;
+
+/// How much of an attribute record is read before its true length is known: the
+/// `HFSPlusAttrKey` (14 bytes plus the name — `com.apple.decmpfs` is 34 more)
+/// and the 16-byte `HFSPlusAttrData` header that states the value's size.
+const ATTR_RECORD_PEEK: usize = 128;
+
+/// How many bytes of an attribute record [`attr_inline_range`] can consume: the
+/// key, the 16-byte data header, and the value itself. `None` when `rec` does
+/// not reach far enough to say.
+fn attr_record_len(rec: &[u8]) -> Option<usize> {
+    if rec.len() < 14 {
+        return None;
+    }
+    let key_len = be16(&rec[0..2]) as usize;
+    let body = 2usize.checked_add(key_len)?;
+    if body.checked_add(16)? > rec.len() {
+        return None;
+    }
+    let attr_size = be32(&rec[body + 12..body + 16]) as usize;
+    body.checked_add(16)?.checked_add(attr_size)
 }
 
 /// If `rec` is an inline-data attribute record named `want_name`, return the

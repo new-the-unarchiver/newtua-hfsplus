@@ -28,9 +28,16 @@ to do with reading an HFS+ volume. Pulling it in adds roughly 5.1 MiB
 `forensicnomicon-core` 57 KiB). We cut this dependency down to the one
 self-contained module we actually use (see below).
 
-We will drop this fork and go back to the upstream crate as soon as upstream
-meets our needs. If you want this code for its own sake, take the upstream
-crate, not our fork.
+**Going back is no longer the plan.** The fork began as one removed dependency
+and is now nine modifications deep, and three of them — 7, 8 and 9 below —
+reshape the reader itself: the catalog is read once instead of per question,
+the volume arrives through a trait instead of a slice, and a file body is read
+in pieces instead of whole. Each removes a cost that grows with the data rather
+than a wart, and together they are most of why this crate is usable on a real
+disk image at all. We would still rather this work lived upstream and would
+offer any of it; but "drop the fork when upstream catches up" stopped being a
+plan we could honestly write down. If you want this code for its own sake, take
+the upstream crate, not our fork.
 
 ### A note on the version we forked
 
@@ -139,8 +146,8 @@ timeline.
    before the first name can be listed** — 218.7 MB of a real DMG to reach the
    1.6 MB of catalogue that a listing actually needs, 1.45 s where `7zz` takes
    0.04 s. `VolumeSource` is `volume_len` plus `read_at(off, len)`, with
-   `read_into` for bodies so an extracted file is not copied twice; `[u8]`,
-   `Vec<u8>` and `[u8; N]` implement it by lending borrowed slices, so an
+   `read_into` for bodies so an extracted file is not copied twice; `[u8]` and
+   `Vec<u8>` implement it by lending borrowed slices, so an
    in-memory volume is exactly as fast as before, and the free functions keep
    their `&[u8]` signatures. `newtua`'s DMG reader implements it over the
    image's chunk table and decompresses only the chunks a read lands in:
@@ -157,15 +164,58 @@ timeline.
    and guessing that from the access pattern was tried and abandoned — the
    thresholds that worked on one image mis-fired on the next.
    Worth offering upstream.
+9. **A file body is read in pieces, not as one `Vec`** (`lib.rs`,
+   `decmpfs.rs`, `vfs.rs`). Upstream's `read_file` returns the whole file at
+   once, which sets two costs. Extraction held a copy of the largest file it
+   passed: a four-gigabyte film inside an image meant four gigabytes of memory,
+   and on a smaller machine that is the system killing the process — an ending
+   nothing can catch and nothing can explain. And `vfs.rs::read_at` rebuilt the
+   entire file on **every** call to copy one buffer out of it, so reading a
+   100 MB file the way that contract intends, in 64 KiB buffers, cost 160 GB of
+   decompression.
+
+   The fork now has one internal walk over a fork's extents and two accesses on
+   top of it: `Catalog::read_file_into(volume, cnid, &mut dyn Write)` writes a
+   body out as it is produced, and `Catalog::read_range(volume, cnid, off, buf)`
+   answers for one range without touching the rest. `read_file` stays, as a
+   wrapper over the first — short things (a symlink target) are still read
+   whole. The format allows all of it without a fight: a normal fork is already
+   a list of extents, and a transparently compressed file is 64 KiB blocks each
+   compressed on its own and addressed by a block table, so the block holding
+   an offset is arithmetic. `decmpfs::Blocks` exposes exactly that — count,
+   range of a block, decode of one block — and pulls each block's compressed
+   bytes out of the resource fork through `decmpfs::ForkBytes` rather than
+   materialising the fork.
+
+   Measured with `/usr/bin/time -l` on `hdiutil`-built volumes, peak process
+   memory (the *peak memory footprint* line, which excludes the memory-mapped
+   volume's own resident pages):
+
+   | volume | before | after |
+   |---|---:|---:|
+   | one 200 MB file | 204.8 MB | 3.6 MB |
+   | one 400 MB file | 405.0 MB | 3.8 MB |
+   | one 400 MB `ditto --hfsCompression` file | 408.4 MB | 2.7 MB |
+
+   Flat, where it used to track the file. Speed is unchanged (extracting a real
+   218 MB DMG payload: 0.23 s against 0.22 s, medians of five), and the 1416
+   extracted entries match the old output byte for byte, with permissions,
+   timestamps and symlink targets compared field by field: zero differences.
+
+   `vfs.rs` follows: `read_at` goes through `read_range`, and `extents` finally
+   reports where a file lies instead of an empty stream — the same walk yields
+   the byte runs. A transparently compressed file reports its **resource**
+   fork's runs with `RunFlags::compressed` set, because what lies there is the
+   payload and not the contents; a carver told otherwise would produce garbage.
+   Worth offering upstream.
 
 Everything else (`src/`, `tests/`) is unmodified from upstream 0.2.0. The
 `vfs`/`forensic-vfs` feature is present but not enabled by the `newtua`
-consumer — the volume is walked/stat'd/read directly instead. Modification 6
-does reach it, though: `vfs.rs` maps `born` from `created` and `modified`
-from `modified`, so both become correct there as well. Modification 7 reaches
-it only through the wrappers: `vfs.rs` still asks one question per call and so
-keeps upstream's cost — it is a per-lookup VFS API with nowhere to hold an
-index, and the `newtua` consumer does not enable it.
+consumer — the volume is walked/stat'd/read directly instead. Modifications 6,
+7 and 9 reach it anyway: `vfs.rs` maps `born` from `created` and `modified`
+from `modified`; `HfsFs` builds one `Catalog` at mount instead of asking
+through the one-shot wrappers; and `read_at`/`extents` are the range access
+above.
 
 ## License
 

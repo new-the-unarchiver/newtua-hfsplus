@@ -83,6 +83,309 @@ impl std::error::Error for DecmpfsError {}
 
 type Result<T> = std::result::Result<T, DecmpfsError>;
 
+/// The resource fork a decoder pulls its blocks out of.
+///
+/// A resource-fork payload is as large as the compressed file, so materialising
+/// it to decode one 64 KiB block would put the whole thing in memory beside the
+/// output — the very cost block-addressed storage exists to avoid. Blocks are
+/// independent and the block table says where each one lies, so the decoder asks
+/// for the bytes of the block it is decoding and for nothing else.
+///
+/// `&[u8]` implements it, so a fork already in hand is passed as a plain slice.
+pub trait ForkBytes {
+    /// Total length of the fork in bytes.
+    fn len(&self) -> u64;
+
+    /// True when the fork holds no bytes at all.
+    fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Append exactly `off .. off + len` of the fork to `out`.
+    ///
+    /// # Errors
+    ///
+    /// [`DecmpfsError::OutOfBounds`] when the fork does not reach that far or
+    /// those bytes cannot be produced. A short read is an error, never a
+    /// silently truncated block.
+    fn read_into(&self, off: u64, len: usize, out: &mut Vec<u8>) -> Result<()>;
+}
+
+// On `&[u8]` rather than on `[u8]`: only a `Sized` type coerces into a trait
+// object, and a bare slice is not one.
+impl ForkBytes for &[u8] {
+    fn len(&self) -> u64 {
+        (*self).len() as u64
+    }
+
+    fn read_into(&self, off: u64, len: usize, out: &mut Vec<u8>) -> Result<()> {
+        let start = usize::try_from(off).map_err(|_| DecmpfsError::OutOfBounds)?;
+        let end = start.checked_add(len).ok_or(DecmpfsError::OutOfBounds)?;
+        out.extend_from_slice(self.get(start..end).ok_or(DecmpfsError::OutOfBounds)?);
+        Ok(())
+    }
+}
+
+/// Ceiling on a single `Vec::with_capacity` taken from a length the volume
+/// stated. Every such number is attacker-controlled; reserving what it claims
+/// turns a two-byte edit into an allocation of any size. The buffer grows to
+/// what actually arrives.
+const CAPACITY_CEILING: usize = 1 << 20;
+
+/// One decmpfs file, seen as the sequence of blocks it is stored as.
+///
+/// This is what makes both accesses possible from one place: reading the file
+/// out is decoding every block in turn and writing each as it appears, and
+/// reading one range is decoding only the blocks that range falls in. Nothing
+/// here holds the file — a block is decoded into a buffer the caller owns and
+/// reuses.
+///
+/// Every even (resource-fork) type stores exactly [`CHUNK_SIZE`] bytes per
+/// block, the last one short, which is what makes a block addressable from an
+/// output offset. An odd (inline) type is one block: its payload lives in the
+/// xattr, which a B-tree node bounds to well under a megabyte.
+pub struct Blocks<'a> {
+    algorithm: Algorithm,
+    compression_type: u32,
+    uncompressed_size: u64,
+    count: usize,
+    layout: Layout<'a>,
+}
+
+/// Where a file's blocks lie and how they are indexed.
+enum Layout<'a> {
+    /// Odd types: the payload follows the 16-byte header in the xattr.
+    Inline(&'a [u8]),
+    /// Type 4: a classic Resource-Manager header, then a block table of
+    /// little-endian `(offset, size)` pairs relative to the table's own start.
+    Zlib { fork: &'a dyn ForkBytes, table: u64 },
+    /// Types 8/10/12: a little-endian header of chunk **end**-offsets. Chunk 0
+    /// starts at `header_size`; chunk *i* starts where chunk *i−1* ended.
+    Chunked {
+        fork: &'a dyn ForkBytes,
+        header_size: u64,
+    },
+}
+
+impl<'a> Blocks<'a> {
+    /// Read a decmpfs header and locate the file's blocks, decoding none of
+    /// them.
+    ///
+    /// `xattr` is the raw `com.apple.decmpfs` attribute; `resource_fork` is
+    /// needed only by the even (resource-fork) types.
+    ///
+    /// # Errors
+    ///
+    /// [`DecmpfsError`] on a malformed header, an unsupported algorithm, a
+    /// missing resource fork, or a block table that does not fit its fork.
+    pub fn open(xattr: &'a [u8], resource_fork: Option<&'a dyn ForkBytes>) -> Result<Self> {
+        if xattr.len() < HEADER_LEN {
+            return Err(DecmpfsError::Truncated);
+        }
+        let magic = le_u32(xattr, 0)?;
+        if magic != MAGIC {
+            return Err(DecmpfsError::BadMagic(magic));
+        }
+        let compression_type = le_u32(xattr, decmpfs_types::COMPRESSION_TYPE_OFFSET)?;
+        let uncompressed_size = le_u64(xattr, decmpfs_types::UNCOMPRESSED_SIZE_OFFSET)?;
+
+        let Some(kind) = decmpfs_types::classify(compression_type) else {
+            return Err(match compression_type {
+                5 => DecmpfsError::Unsupported("decmpfs type 5 (de-dup generation store)"),
+                other => DecmpfsError::UnknownType(other),
+            });
+        };
+        if kind.algorithm == Algorithm::LzBitmap {
+            return Err(DecmpfsError::Unsupported(
+                "decmpfs LZBitmap (no public spec)",
+            ));
+        }
+
+        let (layout, count) = match kind.storage {
+            Storage::Inline => {
+                let payload = xattr.get(HEADER_LEN..).ok_or(DecmpfsError::Truncated)?;
+                (Layout::Inline(payload), 1)
+            }
+            Storage::ResourceFork => {
+                let fork = resource_fork.ok_or(DecmpfsError::MissingResourceFork)?;
+                // How many blocks the *file* has. Taken from the size rather
+                // than from the table, because that is what makes an output
+                // offset addressable: block i is bytes i × CHUNK_SIZE onward,
+                // whatever the table happens to declare.
+                let count = usize::try_from(uncompressed_size.div_ceil(CHUNK_SIZE as u64))
+                    .map_err(|_| DecmpfsError::OutOfBounds)?;
+                match kind.algorithm {
+                    Algorithm::Zlib => {
+                        let header_size = u64::from(fork_be_u32(fork, 0)?);
+                        // The block table proper starts 4 bytes past the
+                        // resource header (a big-endian total-size prefix), and
+                        // block offsets are relative to *that*, not to
+                        // `header_size` — verified against real afsctool forks.
+                        let table = header_size
+                            .checked_add(4)
+                            .ok_or(DecmpfsError::OutOfBounds)?;
+                        let declared = fork_le_u32(fork, table)? as usize;
+                        if declared < count {
+                            return Err(DecmpfsError::OutOfBounds);
+                        }
+                        (Layout::Zlib { fork, table }, count)
+                    }
+                    _ => {
+                        let header_size = u64::from(fork_le_u32(fork, 0)?);
+                        // The header holds headerSize/4 − 1 end-offset slots
+                        // (the first u32 is headerSize itself). It is an upper
+                        // bound: a compressor may over-allocate and zero-pad the
+                        // unused tail, so the file's own block count rules.
+                        let slots = usize::try_from((header_size / 4).saturating_sub(1))
+                            .map_err(|_| DecmpfsError::OutOfBounds)?;
+                        if slots < count {
+                            return Err(DecmpfsError::OutOfBounds);
+                        }
+                        (Layout::Chunked { fork, header_size }, count)
+                    }
+                }
+            }
+        };
+
+        Ok(Blocks {
+            algorithm: kind.algorithm,
+            compression_type,
+            uncompressed_size,
+            count,
+            layout,
+        })
+    }
+
+    /// The decoded length of the whole file, as its header states.
+    #[must_use]
+    pub fn uncompressed_size(&self) -> u64 {
+        self.uncompressed_size
+    }
+
+    /// How many blocks the file is stored as.
+    #[must_use]
+    pub fn count(&self) -> usize {
+        self.count
+    }
+
+    /// The output byte range block `i` covers.
+    #[must_use]
+    pub fn range_of(&self, i: usize) -> std::ops::Range<u64> {
+        match self.layout {
+            Layout::Inline(_) => 0..self.uncompressed_size,
+            _ => {
+                let start = (i as u64).saturating_mul(CHUNK_SIZE as u64);
+                let end = start
+                    .saturating_add(CHUNK_SIZE as u64)
+                    .min(self.uncompressed_size);
+                start..end.max(start)
+            }
+        }
+    }
+
+    /// Which block holds output offset `off`.
+    #[must_use]
+    pub fn index_at(&self, off: u64) -> usize {
+        match self.layout {
+            Layout::Inline(_) => 0,
+            _ => usize::try_from(off / CHUNK_SIZE as u64).unwrap_or(usize::MAX),
+        }
+    }
+
+    /// Decode block `i`, appending exactly [`range_of`](Self::range_of) bytes to
+    /// `out`.
+    ///
+    /// # Errors
+    ///
+    /// [`DecmpfsError`] on a block table pointing outside its fork, a codec
+    /// failure, or a block that decoded to the wrong length. On any error `out`
+    /// is left as it was found: a block is all-or-nothing, so a caller writing
+    /// blocks straight through never emits half of one.
+    pub fn decode(&self, i: usize, out: &mut Vec<u8>) -> Result<()> {
+        if i >= self.count {
+            return Err(DecmpfsError::OutOfBounds);
+        }
+        let range = self.range_of(i);
+        let expected = usize::try_from(range.end - range.start).unwrap_or(usize::MAX);
+        let before = out.len();
+        match self.decode_block(i, expected, out) {
+            Ok(()) if out.len() - before == expected => Ok(()),
+            Ok(()) => {
+                let got = out.len() - before;
+                out.truncate(before);
+                Err(DecmpfsError::LengthMismatch { expected, got })
+            }
+            Err(e) => {
+                out.truncate(before);
+                Err(e)
+            }
+        }
+    }
+
+    /// The decode proper; [`decode`](Self::decode) owns the length contract.
+    fn decode_block(&self, i: usize, expected: usize, out: &mut Vec<u8>) -> Result<()> {
+        match &self.layout {
+            Layout::Inline(payload) => {
+                let decoded =
+                    decode_inline(self.algorithm, payload, expected, self.compression_type)?;
+                out.extend_from_slice(&decoded);
+            }
+            Layout::Zlib { fork, table } => {
+                let entry = table
+                    .checked_add(4)
+                    .and_then(|t| t.checked_add((i as u64).checked_mul(8)?))
+                    .ok_or(DecmpfsError::OutOfBounds)?;
+                let mut e = Vec::with_capacity(8);
+                fork.read_into(entry, 8, &mut e)?;
+                let offset = u64::from(u32::from_le_bytes([e[0], e[1], e[2], e[3]]));
+                let size = u32::from_le_bytes([e[4], e[5], e[6], e[7]]) as usize;
+                let start = table.checked_add(offset).ok_or(DecmpfsError::OutOfBounds)?;
+                let mut block = Vec::with_capacity(size.min(CAPACITY_CEILING));
+                fork.read_into(start, size, &mut block)?;
+                out.extend_from_slice(&inflate(&block)?);
+            }
+            Layout::Chunked { fork, header_size } => {
+                let start = if i == 0 {
+                    *header_size
+                } else {
+                    u64::from(fork_le_u32(*fork, 4 + (i as u64 - 1) * 4)?)
+                };
+                let end = u64::from(fork_le_u32(*fork, 4 + (i as u64) * 4)?);
+                if end < start {
+                    return Err(DecmpfsError::OutOfBounds);
+                }
+                let size = usize::try_from(end - start).map_err(|_| DecmpfsError::OutOfBounds)?;
+                let mut block = Vec::with_capacity(size.min(CAPACITY_CEILING));
+                fork.read_into(start, size, &mut block)?;
+                match self.algorithm {
+                    Algorithm::Lzvn => out.extend_from_slice(&lzvn_decode(&block, expected)?),
+                    Algorithm::Lzfse => out.extend_from_slice(&lzfse_decode(&block)?),
+                    Algorithm::Uncompressed => out.extend_from_slice(&block),
+                    // Zlib forks take the classic-header path; LzBitmap is
+                    // rejected before dispatch. Either here means a routing bug,
+                    // not bad input.
+                    _ => return Err(DecmpfsError::Codec("unexpected algorithm for chunked fork")),
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Read a big-endian `u32` from a fork.
+fn fork_be_u32(fork: &dyn ForkBytes, off: u64) -> Result<u32> {
+    let mut b = Vec::with_capacity(4);
+    fork.read_into(off, 4, &mut b)?;
+    Ok(u32::from_be_bytes([b[0], b[1], b[2], b[3]]))
+}
+
+/// Read a little-endian `u32` from a fork.
+fn fork_le_u32(fork: &dyn ForkBytes, off: u64) -> Result<u32> {
+    let mut b = Vec::with_capacity(4);
+    fork.read_into(off, 4, &mut b)?;
+    Ok(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+}
+
 /// Decode a decmpfs-compressed file to its original bytes.
 ///
 /// `xattr` is the raw `com.apple.decmpfs` attribute (16-byte header, optionally
@@ -90,48 +393,25 @@ type Result<T> = std::result::Result<T, DecmpfsError>;
 /// required only for even (resource-fork) compression types — pass `None` when
 /// the file has no resource fork.
 ///
+/// Holds the whole decoded file, so it suits a payload known to be small (a
+/// symlink target, an inline xattr) and a test. Anything that may be large goes
+/// through [`Blocks`] instead and writes each block as it appears.
+///
 /// # Errors
 ///
 /// Returns a [`DecmpfsError`] on any malformed header, unsupported algorithm,
 /// missing resource fork, codec failure, or output-length mismatch. It never
 /// returns a partially-decoded buffer as success.
 pub fn decompress(xattr: &[u8], resource_fork: Option<&[u8]>) -> Result<Vec<u8>> {
-    if xattr.len() < HEADER_LEN {
-        return Err(DecmpfsError::Truncated);
+    let blocks = Blocks::open(xattr, resource_fork.as_ref().map(|f| f as &dyn ForkBytes))?;
+    let size = blocks.uncompressed_size();
+    let mut out = Vec::with_capacity(usize::try_from(size).unwrap_or(0).min(CAPACITY_CEILING));
+    for i in 0..blocks.count() {
+        blocks.decode(i, &mut out)?;
     }
-    let magic = le_u32(xattr, 0)?;
-    if magic != MAGIC {
-        return Err(DecmpfsError::BadMagic(magic));
-    }
-    let compression_type = le_u32(xattr, decmpfs_types::COMPRESSION_TYPE_OFFSET)?;
-    let uncompressed_size = le_u64(xattr, decmpfs_types::UNCOMPRESSED_SIZE_OFFSET)? as usize;
-
-    let Some(kind) = decmpfs_types::classify(compression_type) else {
-        return Err(match compression_type {
-            5 => DecmpfsError::Unsupported("decmpfs type 5 (de-dup generation store)"),
-            other => DecmpfsError::UnknownType(other),
-        });
-    };
-    if kind.algorithm == Algorithm::LzBitmap {
-        return Err(DecmpfsError::Unsupported(
-            "decmpfs LZBitmap (no public spec)",
-        ));
-    }
-
-    let out = match kind.storage {
-        Storage::Inline => {
-            let payload = xattr.get(HEADER_LEN..).ok_or(DecmpfsError::Truncated)?;
-            decode_inline(kind.algorithm, payload, uncompressed_size, compression_type)?
-        }
-        Storage::ResourceFork => {
-            let fork = resource_fork.ok_or(DecmpfsError::MissingResourceFork)?;
-            decode_resource_fork(kind.algorithm, fork, uncompressed_size)?
-        }
-    };
-
-    if out.len() != uncompressed_size {
+    if out.len() as u64 != size {
         return Err(DecmpfsError::LengthMismatch {
-            expected: uncompressed_size,
+            expected: usize::try_from(size).unwrap_or(usize::MAX),
             got: out.len(),
         });
     }
@@ -181,100 +461,6 @@ fn decode_inline(
     }
 }
 
-/// Decode an even-type payload stored across the resource fork.
-fn decode_resource_fork(
-    algorithm: Algorithm,
-    fork: &[u8],
-    uncompressed_size: usize,
-) -> Result<Vec<u8>> {
-    match algorithm {
-        Algorithm::Zlib => decode_zlib_resource_fork(fork, uncompressed_size),
-        Algorithm::Lzvn | Algorithm::Lzfse | Algorithm::Uncompressed => {
-            decode_chunked_resource_fork(algorithm, fork, uncompressed_size)
-        }
-        // LzBitmap is rejected before dispatch; arm keeps the match total.
-        _ => Err(DecmpfsError::Unsupported("decmpfs unsupported algorithm")),
-    }
-}
-
-/// Zlib resource fork (type 4): classic Resource-Manager header + block table.
-fn decode_zlib_resource_fork(fork: &[u8], uncompressed_size: usize) -> Result<Vec<u8>> {
-    // HFSPlusCmpfRsrcHead: big-endian headerSize, totalSize, dataSize, flags.
-    let header_size = be_u32(fork, 0)? as usize;
-    // At `header_size`: a big-endian total-size prefix (4 bytes), then the block
-    // table proper — little-endian numBlocks, then numBlocks × (offset, size)
-    // little-endian. Block offsets are relative to `header_size + 4` (the start
-    // of the block table, i.e. the numBlocks field), NOT to `header_size`.
-    // (Verified against real afsctool/macOS forks — a synthetic round-trip can
-    // pass with the wrong base because it is self-consistent.)
-    let table = header_size
-        .checked_add(4)
-        .ok_or(DecmpfsError::OutOfBounds)?;
-    let num_blocks = le_u32(fork, table)? as usize;
-    let mut out = Vec::with_capacity(uncompressed_size);
-    for i in 0..num_blocks {
-        let entry = table
-            .checked_add(4)
-            .and_then(|b| b.checked_add(i.checked_mul(8)?))
-            .ok_or(DecmpfsError::OutOfBounds)?;
-        let offset = le_u32(fork, entry)? as usize;
-        let size = le_u32(fork, entry + 4)? as usize;
-        let start = table.checked_add(offset).ok_or(DecmpfsError::OutOfBounds)?;
-        let end = start.checked_add(size).ok_or(DecmpfsError::OutOfBounds)?;
-        let block = fork.get(start..end).ok_or(DecmpfsError::OutOfBounds)?;
-        out.extend_from_slice(&inflate(block)?);
-    }
-    Ok(out)
-}
-
-/// LZVN/LZFSE/uncompressed resource fork (types 8/12/10):
-/// `HFSPlusCmpfLZVNRsrcHead` — little-endian headerSize then chunk end-offsets.
-fn decode_chunked_resource_fork(
-    algorithm: Algorithm,
-    fork: &[u8],
-    uncompressed_size: usize,
-) -> Result<Vec<u8>> {
-    let header_size = le_u32(fork, 0)? as usize;
-    // The header holds headerSize/4 − 1 chunk end-offsets (the first u32 is the
-    // headerSize itself). Chunk data begins at `header_size`.
-    // headerSize/4 − 1 is an *upper bound* on the chunk count: the compressor may
-    // over-allocate the end-offset table and zero-pad the unused slots (observed
-    // in afsctool LZFSE forks). The true count is ceil(uncompressed_size /
-    // CHUNK_SIZE); the loop stops once it has produced that many bytes, never
-    // reading a zero-padding slot.
-    let n_slots = (header_size / 4)
-        .checked_sub(1)
-        .ok_or(DecmpfsError::OutOfBounds)?;
-    let mut out = Vec::with_capacity(uncompressed_size);
-    let mut src = header_size;
-    for i in 0..n_slots {
-        if out.len() >= uncompressed_size {
-            break;
-        }
-        let end = le_u32(fork, 4 + i * 4)? as usize;
-        if end < src {
-            return Err(DecmpfsError::OutOfBounds);
-        }
-        let chunk = fork.get(src..end).ok_or(DecmpfsError::OutOfBounds)?;
-        // Each chunk decodes to CHUNK_SIZE bytes, except the last (the remainder).
-        let chunk_uncompressed = uncompressed_size
-            .checked_sub(out.len())
-            .ok_or(DecmpfsError::OutOfBounds)?
-            .min(CHUNK_SIZE);
-        let decoded = match algorithm {
-            Algorithm::Lzvn => lzvn_decode(chunk, chunk_uncompressed)?,
-            Algorithm::Lzfse => lzfse_decode(chunk)?,
-            Algorithm::Uncompressed => chunk.to_vec(),
-            // Zlib forks take the classic-header path; LzBitmap is rejected
-            // before dispatch. Either here means a routing bug, not bad input.
-            _ => return Err(DecmpfsError::Codec("unexpected algorithm for chunked fork")),
-        };
-        out.extend_from_slice(&decoded);
-        src = end;
-    }
-    Ok(out)
-}
-
 /// Inflate a zlib stream (DEFLATE with a zlib wrapper).
 fn inflate(data: &[u8]) -> Result<Vec<u8>> {
     let mut decoder = flate2::read::ZlibDecoder::new(data);
@@ -310,12 +496,6 @@ fn le_u32(data: &[u8], offset: usize) -> Result<u32> {
     let end = offset.checked_add(4).ok_or(DecmpfsError::OutOfBounds)?;
     let bytes = data.get(offset..end).ok_or(DecmpfsError::OutOfBounds)?;
     Ok(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
-}
-
-fn be_u32(data: &[u8], offset: usize) -> Result<u32> {
-    let end = offset.checked_add(4).ok_or(DecmpfsError::OutOfBounds)?;
-    let bytes = data.get(offset..end).ok_or(DecmpfsError::OutOfBounds)?;
-    Ok(u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
 }
 
 fn le_u64(data: &[u8], offset: usize) -> Result<u64> {
