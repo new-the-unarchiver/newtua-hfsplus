@@ -52,7 +52,7 @@ timeline.
 
 1. **`[package]` in `Cargo.toml`**: `name`, `version`, `repository`, and
    `readme` changed to describe this fork (`newtua-hfsplus`,
-   `0.2.0-newtua.2`, this repository); `homepage` and `documentation`
+   `0.3.0-newtua.1`, this repository); `homepage` and `documentation`
    (previously pointing at the upstream repository and its docs.rs page)
    removed. `edition` stays `2021`, unchanged from upstream — it is **not**
    bumped to `2024` even though that is the default for `newtua`-authored
