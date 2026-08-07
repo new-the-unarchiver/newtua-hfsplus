@@ -11,12 +11,12 @@
 //! (Paranoid Gatekeeper).
 
 use forensic_vfs::{
-    Allocation, DirEntry, DirStream, ExtentStream, FileId, FileSystem, FsKind, FsMeta, MacbTimes,
-    NodeKind, NodeStream, ResidencyKind, SectorSizes, SmallHex, StreamId, TimeResolution,
-    TimeSource, TimeStamp, TimeZonePolicy, VfsError, VfsResult,
+    Allocation, ByteRun, DirEntry, DirStream, ExtentStream, FileId, FileSystem, FsKind, FsMeta,
+    MacbTimes, NodeKind, NodeStream, ResidencyKind, RunAlloc, RunFlags, RunInfo, SectorSizes,
+    SmallHex, StreamId, TimeResolution, TimeSource, TimeStamp, TimeZonePolicy, VfsError, VfsResult,
 };
 
-use crate::{HfsStat, HfsVolume, ROOT_FOLDER_CNID};
+use crate::{Catalog, HfsStat, HfsVolume, ROOT_FOLDER_CNID};
 
 /// Seconds between the HFS+ epoch (1904-01-01 UTC) and the Unix epoch
 /// (1970-01-01 UTC). HFS+ timestamps are `u32` seconds since 1904; this rebases
@@ -57,6 +57,15 @@ fn hfs_time(secs: u32) -> TimeStamp {
 /// `&self` and the handle is trivially `Send + Sync`.
 pub struct HfsFs {
     volume: Vec<u8>,
+    /// The catalog, read once at mount. A `FileSystem` is asked one question per
+    /// call, so going through the one-shot free functions would rebuild this
+    /// index for every directory listed and every file read — which is the very
+    /// cost [`Catalog`] exists to remove, paid once per node instead of once
+    /// per mount.
+    catalog: Catalog,
+    /// Allocation block size, kept from the header so `sector_sizes` does not
+    /// re-parse it on every call.
+    block_size: u32,
 }
 
 impl HfsFs {
@@ -64,11 +73,19 @@ impl HfsFs {
     /// header sits at offset 1024). Fails loud if the buffer carries no HFS+
     /// signature — never a silent empty filesystem.
     pub fn new(volume: Vec<u8>) -> VfsResult<Self> {
-        let _: HfsVolume = crate::parse(&volume).ok_or_else(|| VfsError::Bootstrap {
+        let header: HfsVolume = crate::parse(&volume).ok_or_else(|| VfsError::Bootstrap {
             stage: "hfs+ volume header",
             detail: "no HFS+/HFSX signature at offset 1024".to_string(),
         })?;
-        Ok(Self { volume })
+        let catalog = Catalog::open(&volume).ok_or_else(|| VfsError::Bootstrap {
+            stage: "hfs+ catalog",
+            detail: "cannot locate the catalog B-tree".to_string(),
+        })?;
+        Ok(Self {
+            volume,
+            catalog,
+            block_size: header.block_size,
+        })
     }
 }
 
@@ -84,14 +101,12 @@ impl FileSystem for HfsFs {
     fn sector_sizes(&self) -> SectorSizes {
         // HFS+ has no separate sector concept exposed by the reader; the
         // allocation block is the meaningful unit. Report the block size as the
-        // cluster/block, and fall back to 512 for the logical/physical sector
-        // (the conventional HFS+ device sector) when the header is unreadable —
-        // which cannot happen after `new` validated it.
-        let block = crate::parse(&self.volume).map_or(512, |v| v.block_size);
+        // cluster/block, and 512 for the logical/physical sector — the
+        // conventional HFS+ device sector.
         SectorSizes {
             logical: 512,
             physical: 512,
-            cluster_or_block: block,
+            cluster_or_block: self.block_size,
         }
     }
 
@@ -101,13 +116,9 @@ impl FileSystem for HfsFs {
 
     fn read_dir(&self, ino: FileId) -> VfsResult<DirStream> {
         let cnid = cnid_of(ino)?;
-        let entries = crate::list_dir(&self.volume, cnid).ok_or_else(|| VfsError::Decode {
-            layer: "hfs+ catalog",
-            offset: 0,
-            detail: format!("cannot list directory CNID {cnid}"), // cov:unreachable: list_dir returns None only if locate_catalog fails, impossible after new() validated the header
-            bytes: SmallHex::new(&[]), // cov:unreachable: same guard as above
-        })?; // cov:unreachable: same guard as above
-        let out: Vec<VfsResult<DirEntry>> = entries
+        let out: Vec<VfsResult<DirEntry>> = self
+            .catalog
+            .list_dir(cnid)
             .into_iter()
             .map(|e| {
                 Ok(DirEntry {
@@ -124,22 +135,47 @@ impl FileSystem for HfsFs {
         Ok(DirStream::new(out.into_iter()))
     }
 
-    fn extents(&self, _ino: FileId, _stream: StreamId) -> VfsResult<ExtentStream> {
-        // The reader materializes whole forks; per-run extent byte-run exposure
-        // is a follow-up (it would re-parse the fork's HFSPlusForkData extents
-        // here). Return an empty stream rather than fabricate runs.
-        Ok(ExtentStream::empty())
+    fn extents(&self, ino: FileId, stream: StreamId) -> VfsResult<ExtentStream> {
+        let cnid = cnid_of(ino)?;
+        if stream != StreamId::Default {
+            return Err(VfsError::Unsupported {
+                layer: "hfs+ stream",
+                scheme: format!("{stream:?}"),
+            });
+        }
+        // A node with no fork — a directory, or a compressed file whose payload
+        // is inline in the attribute B-tree — occupies no run. That is an
+        // answer, so it is an empty stream and not an error.
+        let runs = self
+            .catalog
+            .file_runs(&self.volume, cnid)
+            .unwrap_or_default();
+        let out: Vec<VfsResult<RunInfo>> = runs
+            .into_iter()
+            .map(|r| {
+                Ok(RunInfo {
+                    run: ByteRun {
+                        image_offset: r.offset,
+                        len: r.len,
+                        flags: RunFlags {
+                            compressed: r.compressed,
+                            ..RunFlags::default()
+                        },
+                    },
+                    // HFS+ has an allocation bitmap, but a run reached through a
+                    // live catalog record is allocated by construction; carving
+                    // deleted records is the follow-up that would need the
+                    // bitmap.
+                    alloc: RunAlloc::Allocated,
+                })
+            })
+            .collect();
+        Ok(ExtentStream::new(out.into_iter()))
     }
 
     fn lookup(&self, parent: FileId, name: &[u8]) -> VfsResult<Option<FileId>> {
         let cnid = cnid_of(parent)?;
-        let entries = crate::list_dir(&self.volume, cnid).ok_or_else(|| VfsError::Decode {
-            layer: "hfs+ catalog",
-            offset: 0,
-            detail: format!("cannot list directory CNID {cnid}"), // cov:unreachable: list_dir returns None only if locate_catalog fails, impossible after new() validated the header
-            bytes: SmallHex::new(&[]), // cov:unreachable: same guard as above
-        })?; // cov:unreachable: same guard as above
-        for e in entries {
+        for e in self.catalog.list_dir(cnid) {
             if e.name.as_bytes() == name {
                 return Ok(Some(FileId::Opaque(u64::from(e.cnid))));
             }
@@ -149,7 +185,7 @@ impl FileSystem for HfsFs {
 
     fn meta(&self, ino: FileId) -> VfsResult<FsMeta> {
         let cnid = cnid_of(ino)?;
-        let s: HfsStat = crate::stat(&self.volume, cnid).ok_or_else(|| VfsError::Decode {
+        let s: HfsStat = self.catalog.stat(cnid).ok_or_else(|| VfsError::Decode {
             layer: "hfs+ catalog",
             offset: 0,
             detail: format!("no catalog record for CNID {cnid}"),
@@ -188,19 +224,19 @@ impl FileSystem for HfsFs {
                 scheme: format!("{stream:?}"),
             });
         }
-        let data = crate::read_file(&self.volume, cnid).ok_or_else(|| VfsError::Decode {
-            layer: "hfs+ file",
-            offset: off,
-            detail: format!("cannot read file CNID {cnid}"),
-            bytes: SmallHex::new(&[]),
-        })?;
-        let start = usize::try_from(off).unwrap_or(usize::MAX);
-        if start >= data.len() {
-            return Ok(0);
-        }
-        let n = buf.len().min(data.len() - start);
-        buf[..n].copy_from_slice(&data[start..start + n]);
-        Ok(n)
+        // Only what the range needs. Assembling the whole file and copying one
+        // buffer out of it — what this used to do — made a caller reading a
+        // file the way this contract intends, in buffers, pay for the file once
+        // per buffer: a hundred megabytes read in 64 KiB pieces cost a hundred
+        // and sixty gigabytes of decompression.
+        self.catalog
+            .read_range(&self.volume, cnid, off, buf)
+            .ok_or_else(|| VfsError::Decode {
+                layer: "hfs+ file",
+                offset: off,
+                detail: format!("cannot read file CNID {cnid}"),
+                bytes: SmallHex::new(&[]),
+            })
     }
 
     fn read_link(&self, _ino: FileId, _cap: usize) -> VfsResult<Vec<u8>> {

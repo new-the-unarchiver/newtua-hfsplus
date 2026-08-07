@@ -172,6 +172,51 @@ fn stat_reads_the_dates_from_their_own_fields() {
     assert_eq!(s.modified, clean.modified);
 }
 
+#[test]
+fn catalog_answers_every_question_from_one_read() {
+    // `Catalog` is the whole point of the reader: the B-tree is read once and
+    // every later question is answered from that one pass. The convenience
+    // free functions each build one and throw it away, so testing only through
+    // them would leave the reusable object itself unexercised — and it is the
+    // object every real caller holds.
+    let vol = nested();
+    let cat = hfs::Catalog::open(&vol).expect("open catalog");
+
+    // Same answers as the one-shot helpers, from a single index.
+    assert_eq!(cat.list_root(), hfs::list_root(&vol).unwrap());
+    assert_eq!(cat.walk(), hfs::walk(&vol).unwrap());
+
+    let sub = cat
+        .list_root()
+        .into_iter()
+        .find(|e| e.name == "SUB")
+        .expect("SUB in root");
+    assert!(sub.is_dir);
+    assert_eq!(cat.list_dir(sub.cnid).len(), 1);
+
+    let nested_file = cat
+        .walk()
+        .into_iter()
+        .find(|e| e.path == "SUB/NESTED.TXT")
+        .expect("nested file");
+    assert_eq!(
+        cat.read_file(&vol, nested_file.cnid).unwrap(),
+        b"nested data"
+    );
+    assert_eq!(cat.stat(nested_file.cnid).unwrap().size, 11);
+
+    // A CNID no record carries, and a folder with no children, both answer
+    // without pretending: no entry, no empty-looking file.
+    assert!(cat.stat(999_999).is_none());
+    assert!(cat.read_file(&vol, 999_999).is_none());
+    assert!(cat.list_dir(999_999).is_empty());
+}
+
+#[test]
+fn catalog_of_a_non_hfs_buffer_is_none() {
+    assert!(hfs::Catalog::open(&[0u8; 4096][..]).is_none());
+}
+
 fn nested() -> Vec<u8> {
     std::fs::read(concat!(
         env!("CARGO_MANIFEST_DIR"),
